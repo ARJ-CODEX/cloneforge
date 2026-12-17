@@ -1,0 +1,73 @@
+CloneForge — Proprietary A.R.J License
+
+Copyright (c) A.R.J. All rights reserved.
+
+1. Ownership
+   CloneForge, including its source code, artwork, icon, documentation, the
+   CloneForge name, and the FORGE brand presentation used by this product,
+   is the exclusive property of A.R.J. No ownership or intellectual
+   property right is transferred by downloading, installing, or using the
+   software.
+
+2. Permitted use
+   A.R.J grants you a personal, non-exclusive, non-transferable, revocable
+   license to install and use official CloneForge releases, obtained from
+   A.R.J's official channels, on Android devices that you own or manage,
+   for your own lawful purposes.
+
+3. Restrictions
+   Except where applicable law expressly permits otherwise, you may not:
+   (a) copy, redistribute, sell, rent, lease, sublicense, or publish the
+       software or any part of it;
+   (b) modify the software, create derivative works from it, or remove or
+       alter any copyright, brand, or ownership notice;
+   (c) decompile, disassemble, or reverse engineer the software;
+   (d) use the CloneForge name, the FORGE brand, or the CloneForge icon to
+       present another product as CloneForge or as endorsed by A.R.J;
+   (e) use the software to infringe the rights of any third party,
+       including cloning or extracting applications you do not have the
+       right to use, or circumventing technical protection measures in
+       violation of law or of the relevant publisher's terms.
+
+4. Public source availability
+   Where A.R.J publishes source code for transparency, inspection, or
+   security review, that publication does not grant any right to copy,
+   reuse, modify, or redistribute the code, artwork, or text. All rights
+   remain reserved unless A.R.J grants a separate written license.
+
+5. Contributions and credit
+   Suggestions and verified bug reports do not create ownership or
+   co-authorship. A.R.J may credit verified contributors by name and
+   GitHub profile with their consent, as described in CONTRIBUTORS.md.
+   Ownership of CloneForge remains solely with A.R.J.
+
+6. Signing and official releases
+   Only builds signed with the official A.R.J release key and published
+   through A.R.J's official channels are official CloneForge releases.
+   A.R.J is not responsible for builds produced or modified by others.
+
+7. No warranty
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND NON-INFRINGEMENT.
+   Cloning and extracting applications can affect how those applications
+   behave, update, or authenticate; you use those features at your own
+   risk and are responsible for keeping backups of your data.
+
+8. Limitation of liability
+   IN NO EVENT SHALL A.R.J BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE,
+   ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR ITS USE,
+   INCLUDING LOSS OF DATA, LOSS OF ACCESS TO THIRD-PARTY ACCOUNTS, OR
+   DEVICE OR APPLICATION MALFUNCTION, TO THE MAXIMUM EXTENT PERMITTED BY
+   APPLICABLE LAW.
+
+9. Termination
+   This license terminates automatically if you breach any of its terms.
+   On termination you must stop using the software and delete all copies
+   in your possession.
+
+10. Governing terms for third-party material
+    CloneForge may interoperate with Android platform components provided
+    by their respective owners. Those components remain subject to their
+    own licenses, which are not altered by this license.

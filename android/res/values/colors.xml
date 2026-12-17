@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="forge_black">#0B0B0D</color>
+    <color name="forge_surface">#17171B</color>
+    <color name="forge_gold">#D9A62E</color>
+    <color name="forge_gold_bright">#F2C14E</color>
+    <color name="forge_red">#C8102E</color>
+    <color name="forge_text">#F5F1E6</color>
+</resources>
