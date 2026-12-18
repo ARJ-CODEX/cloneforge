@@ -31,12 +31,12 @@ No Gradle. Every stage is explicit and verified:
 Output: ../release/CloneForge-1.0.0-android.apk and ../release/SHA256SUMS.
 
 Toolchain (A.R.J native build layout):
-  $JDK_HOME
-  $ANDROID_SDK/build-tools/35.0.0
-  $ANDROID_SDK/platforms/android-35/android.jar
+  ~/workspace/native-build/toolchain/jdk21
+  ~/workspace/native-build/toolchain/android-sdk/build-tools/35.0.0
+  ~/workspace/native-build/toolchain/android-sdk/platforms/android-35/android.jar
 Signing material:
-  $ARJ_SIGNING_DIR/arj-release.keystore (alias arj-release)
-  $ARJ_SIGNING_DIR/apksigner-pass.txt (password file, unread here)
+  ~/workspace/native-signing/arj-release.keystore (alias arj-release)
+  ~/workspace/native-signing/apksigner-pass.txt (password file, unread here)
 """
 
 import hashlib
@@ -62,7 +62,7 @@ TOOLCHAIN = Path.home() / "workspace" / "native-build" / "toolchain"
 JDK = TOOLCHAIN / "jdk21"
 BUILD_TOOLS = TOOLCHAIN / "android-sdk" / "build-tools" / "35.0.0"
 ANDROID_JAR = TOOLCHAIN / "android-sdk" / "platforms" / "android-35" / "android.jar"
-SIGNING_DIR = Path(os.environ.get("ARJ_SIGNING_DIR", "signing"))
+SIGNING_DIR = Path.home() / "workspace" / "native-signing"
 KEYSTORE = SIGNING_DIR / "arj-release.keystore"
 PASS_FILE = SIGNING_DIR / "apksigner-pass.txt"
 KEY_ALIAS = "arj-release"
