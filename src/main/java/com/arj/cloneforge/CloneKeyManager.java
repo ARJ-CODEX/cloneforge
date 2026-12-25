@@ -100,9 +100,11 @@ final class CloneKeyManager {
         return new KeyMaterial(pair.getPrivate(), cert);
     }
 
-    synchronized void delete(String clonePackage) {
+    /** True only when the key file is gone; callers must not claim the
+     *  key was deleted (and a rebuild would start fresh) otherwise. */
+    synchronized boolean delete(String clonePackage) {
         File f = keyFile(clonePackage);
-        if (f.exists()) f.delete();
+        boolean fileGone = !f.exists() || f.delete();
         try {
             KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
             ks.load(null);
@@ -111,6 +113,7 @@ final class CloneKeyManager {
         } catch (Exception ignored) {
             // Best effort; an orphaned wrapping key holds no clone data by itself.
         }
+        return fileGone && !f.exists();
     }
 
     private File keyFile(String clonePackage) {
@@ -170,18 +173,23 @@ final class CloneKeyManager {
         byte[] ciphertext = cipher.doFinal(plain.toByteArray());
 
         File tmp = new File(dir, f.getName() + ".tmp");
-        FileOutputStream fos = new FileOutputStream(tmp);
-        DataOutputStream out = new DataOutputStream(fos);
         try {
-            out.writeInt(MAGIC);
-            out.writeInt(iv.length);
-            out.write(iv);
-            out.writeInt(ciphertext.length);
-            out.write(ciphertext);
-            out.flush();
-            fos.getFD().sync();
-        } finally {
-            out.close();
+            FileOutputStream fos = new FileOutputStream(tmp);
+            DataOutputStream out = new DataOutputStream(fos);
+            try {
+                out.writeInt(MAGIC);
+                out.writeInt(iv.length);
+                out.write(iv);
+                out.writeInt(ciphertext.length);
+                out.write(ciphertext);
+                out.flush();
+                fos.getFD().sync();
+            } finally {
+                out.close();
+            }
+        } catch (Exception e) {
+            tmp.delete();
+            throw e;
         }
         if (!tmp.renameTo(f)) {
             tmp.delete();

@@ -40,8 +40,21 @@ import java.util.regex.Pattern;
  * overwrite it rather than destroy the only copy of the user's records.
  */
 final class Registry {
-    static final int MAX_IMPORT_BYTES = 1024 * 1024;
+    // The import/load cap must exceed the largest registry this app can
+    // itself write, or its own export (and eventually its own registry
+    // file) is rejected as oversize/corrupt: 500 entries, each with two
+    // 255-char packages, an 80-char label, a 64-char version name and
+    // 200 removed permissions of 160 chars, serialize to roughly 17 MB
+    // of compact JSON in the worst case. 20 MB covers that bound with
+    // margin; entry/field caps below still bound what is accepted.
+    static final int MAX_IMPORT_BYTES = 20 * 1024 * 1024;
     static final int MAX_ENTRIES = 500;
+    static final int MAX_LABEL_CHARS = 80;
+    static final int MAX_VERSION_NAME_CHARS = 64;
+    static final int MAX_REMOVED_PERMISSIONS = 200;
+    static final int MAX_PERMISSION_CHARS = 160;
+    private static final Pattern PERMISSION_PATTERN =
+            Pattern.compile("^[A-Za-z0-9_.]+$");
     private static final int MAX_CORRUPT_BACKUPS = 3;
     private static final Pattern PACKAGE_PATTERN =
             Pattern.compile("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$");
@@ -152,6 +165,10 @@ final class Registry {
 
     private void loadLocked(boolean force) {
         if (!file.isFile()) {
+            // No file means nothing corrupt is being protected: without
+            // this, a once-unpreserved corrupt file that was later
+            // removed blocked every save for the process lifetime.
+            corruptUnpreserved = false;
             if (loadedModified != -1L || force) {
                 entries.clear();
                 loadedModified = -1L;
@@ -307,13 +324,43 @@ final class Registry {
         loadLocked(true);
     }
 
+    /**
+     * Bounds an entry to exactly what {@link #parse} accepts, so a record
+     * written by this app always loads and re-imports. Without this, one
+     * overlong label/version or one permission name outside the accepted
+     * charset made the whole registry file parse as corrupt on next load.
+     */
+    static Entry sanitize(Entry entry) {
+        Entry e = entry.copy();
+        e.label = Ui.trim(e.label, MAX_LABEL_CHARS);
+        e.versionName = Ui.trim(e.versionName, MAX_VERSION_NAME_CHARS);
+        if (e.versionCode < 0) e.versionCode = 0;
+        if (e.createdAt < 0) e.createdAt = 0;
+        e.source = "file".equals(e.source) ? "file" : "installed";
+        List<String> removed = new ArrayList<String>();
+        if (e.removedPermissions != null) {
+            for (String perm : e.removedPermissions) {
+                if (removed.size() >= MAX_REMOVED_PERMISSIONS) break;
+                if (perm == null || perm.length() == 0
+                        || perm.length() > MAX_PERMISSION_CHARS
+                        || !PERMISSION_PATTERN.matcher(perm).matches()) {
+                    continue;
+                }
+                if (!removed.contains(perm)) removed.add(perm);
+            }
+        }
+        e.removedPermissions = removed;
+        return e;
+    }
+
     void upsert(Entry entry) throws IOException, JSONException {
         synchronized (LOCK) {
             refreshLocked();
             List<Entry> before = snapshotLocked();
-            Entry existing = findLocked(entry.clonePackage);
+            Entry clean = sanitize(entry);
+            Entry existing = findLocked(clean.clonePackage);
             if (existing != null) entries.remove(existing);
-            entries.add(0, entry.copy());
+            entries.add(0, clean);
             while (entries.size() > MAX_ENTRIES) entries.remove(entries.size() - 1);
             saveOrRollbackLocked(before);
         }
@@ -385,7 +432,7 @@ final class Registry {
         JSONArray arr = new JSONArray();
         for (Entry e : entries) arr.put(e.toJson());
         root.put("clones", arr);
-        return root.toString(2);
+        return root.toString();
     }
 
     /** Merges imported entries (by clone package). Returns how many were accepted. */
@@ -420,7 +467,7 @@ final class Registry {
     static List<Entry> parse(String text) throws Exception {
         if (text == null || text.length() == 0) throw new IOException("Registry file is empty.");
         if (text.getBytes(UTF8).length > MAX_IMPORT_BYTES) {
-            throw new IOException("Registry file is larger than 1 MB and was rejected.");
+            throw new IOException("Registry file is larger than 20 MB and was rejected.");
         }
         JSONObject root = new JSONObject(text);
         JSONArray arr = root.optJSONArray("clones");
@@ -436,8 +483,8 @@ final class Registry {
             Entry e = new Entry();
             e.originalPackage = o.optString("originalPackage", "");
             e.clonePackage = o.optString("clonePackage", "");
-            e.label = Ui.trim(o.optString("label", ""), 80);
-            e.versionName = Ui.trim(o.optString("versionName", ""), 64);
+            e.label = Ui.trim(o.optString("label", ""), MAX_LABEL_CHARS);
+            e.versionName = Ui.trim(o.optString("versionName", ""), MAX_VERSION_NAME_CHARS);
             e.versionCode = o.optLong("versionCode", 0L);
             e.createdAt = o.optLong("createdAt", 0L);
             e.harden = o.optBoolean("harden", false);
@@ -456,10 +503,11 @@ final class Registry {
             }
             JSONArray rp = o.optJSONArray("removedPermissions");
             if (rp != null) {
-                if (rp.length() > 200) throw new IOException("Entry " + (i + 1) + " lists too many permissions.");
+                if (rp.length() > MAX_REMOVED_PERMISSIONS) throw new IOException("Entry " + (i + 1) + " lists too many permissions.");
                 for (int j = 0; j < rp.length(); j++) {
                     String p = rp.optString(j, "");
-                    if (p.length() == 0 || p.length() > 160 || !p.matches("^[A-Za-z0-9_.]+$")) {
+                    if (p.length() == 0 || p.length() > MAX_PERMISSION_CHARS
+                            || !PERMISSION_PATTERN.matcher(p).matches()) {
                         throw new IOException("Entry " + (i + 1) + " has an invalid permission name.");
                     }
                     if (!e.removedPermissions.contains(p)) e.removedPermissions.add(p);

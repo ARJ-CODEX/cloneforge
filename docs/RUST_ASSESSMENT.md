@@ -72,7 +72,7 @@ safety would help most.
 
 ## Decision
 
-CloneForge 1.0.0 is written in Java against the Android platform APIs, with
+CloneForge 1.0.1 is written in Java against the Android platform APIs, with
 no Rust component. This is a deliberate, recorded decision under the
 assess-Rust-first law, not an oversight — but it is a decision made
 without benchmark evidence (below), and one revisit trigger has already

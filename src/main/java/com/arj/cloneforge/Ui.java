@@ -5,6 +5,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.os.Build;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.text.Layout;
@@ -100,15 +101,27 @@ final class Ui {
 
     static TextView title(Context c, String s) {
         TextView t = text(c, s, 22f, TEXT, true);
+        markHeading(t);
         t.setPadding(0, dp(c, 4), 0, dp(c, 2));
         return t;
     }
 
     static TextView sectionTitle(Context c, String s) {
         TextView t = text(c, s.toUpperCase(Locale.US), 13f, GOLD_BRIGHT, true);
+        markHeading(t);
         t.setLetterSpacing(0.12f);
         t.setPadding(dp(c, 2), dp(c, 16), dp(c, 2), dp(c, 6));
         return t;
+    }
+
+    /**
+     * Screen/section titles are real accessibility headings, so
+     * TalkBack heading navigation can move through long screens such
+     * as the Guide instead of reading every paragraph in order.
+     * setAccessibilityHeading exists from API 28; minSdk is 26.
+     */
+    private static void markHeading(TextView t) {
+        if (Build.VERSION.SDK_INT >= 28) t.setAccessibilityHeading(true);
     }
 
     static TextView body(Context c, String s) {

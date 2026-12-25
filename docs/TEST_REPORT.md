@@ -1,6 +1,6 @@
 # CloneForge Test Report
 
-Status: CloneForge 1.0.0 is prepared for owner approval. It is not
+Status: CloneForge 1.0.1 is prepared for owner approval. It is not
 published. Split-set cloning is real-device verified (below); custom
 clone icon verification on a real phone is still pending. This report separates
 local evidence from work that still requires a real Android device, so a
@@ -26,21 +26,60 @@ local pass is never read as a device pass.
   launchable activity expanded correctly. These are single-APK clones;
   split-set cloning is covered by the synthetic split fixtures below,
   not by a real split app in this environment.
-- Static checks: `python3 tests/static-check.py` passed, 28 passed,
+- Static checks: `python3 tests/static-check.py` passed, 36 passed,
   0 failed, 0 skipped.
   The checks fail closed: missing files, a missing manifest, missing
   icon tooling, permission creep beyond the declared permission set,
   or documentation that contradicts the split/Rust/test status are
   failures, not skips. A missing-file simulation fails gracefully with a
   non-zero exit instead of crashing.
-- Build (fresh after custom clone icon support):
-  230 compiled classes were present in the dex, including inner and
-  anonymous classes; package `com.arj.cloneforge`, versionCode 10000,
-  versionName 1.0.0, minSdk 26, targetSdk 35, 461,808 bytes,
-  SHA-256 b0da700a7a8fa6c2693613cac9cea04999b5377d00d7c83afa20801c0509c19e.
+- Orphan pending-install recovery (2026-12-24): a pending install
+  record left by a restart or process death during the system
+  confirmation no longer blocks that clone package forever. The
+  record carries a timestamp and its PackageInstaller session id
+  (recorded before commit); an install live in the current process
+  is never cleared or promoted, a provably landed install (same
+  version, updated after the record) is registered on startup or on
+  the next build attempt, and clearing a gone/never-committed/
+  stale/legacy record requires explicit user confirmation. Install
+  results are session-correlated so a stale session cannot register
+  or delete a newer build's record. Evidence: 17 new core decision
+  assertions including negative cases (live install, previous clone
+  mistaken for landing, legacy record), core suite rerun at 1564
+  assertions passed, static gate 36 passed, full Java sources
+  compiled with the build script's Java 8 flags against the
+  Android 35 jar, and mutation checks confirming the static gate
+  fails on a silent startup clear and on removing the live-install
+  block. Real restart/process death during install confirmation on
+  a phone is NOT TESTED.
+- Fresh7 review fixes (2026-12-24): Android 15/16 edge-to-edge window
+  insets pad the main panel and drawer content by the system-bar,
+  display-cutout and IME insets (typed insets behind API 30, cutout
+  behind API 28, legacy insets on API 26-29; dialogs fit the bars and
+  resize for the keyboard); an install result for an editor edited
+  while the installer waited resets that editor's build controls
+  instead of leaving Build disabled and Cancel dead; build, import
+  and export register atomically as cache users against an exclusive
+  cache clear; and both guides warn that hardcoded `content://`
+  provider authorities in dex are not rewritten. Evidence: static
+  gate 36 passed including the fresh7 F1-F4 check (mutation-checked:
+  removing the main inset padding, the edited-editor reset, the
+  import cache registration, or the guide warning each fails it),
+  core suite rerun at 1564 assertions passed, and full Java sources
+  compiled with Java 8 flags against the Android 35 jar (242 class
+  files). Real Android 15/16 device behaviour — status/navigation
+  bar and keyboard overlap, edited-editor install, and cache-clear
+  timing — is NOT TESTED.
+- Build (fresh 1.0.1 pack, 2026-12-25):
+  242 compiled classes were present in the dex, including inner and
+  anonymous classes; package `com.arj.cloneforge`, versionCode 10001,
+  versionName 1.0.1, minSdk 26, targetSdk 35, 478,192 bytes,
+  SHA-256 95c0b308bb00c356aaa9cd139bb03e54a194235aa16710a3df115dd9da84c6b9.
   apksigner v2+v3 verified, zipalign verified.
   `sha256sum -c release/SHA256SUMS` passed for the APK, release notes,
-  and icon.
+  and icon. Static gate 36 passed, 0 failed; core suite 1564
+  assertions passed. Real-phone install/launch of 1.0.1 is NOT
+  TESTED (real-device verification remains pending for this build).
 - Permissions: `QUERY_ALL_PACKAGES`, `REQUEST_INSTALL_PACKAGES`, and
   `REQUEST_DELETE_PACKAGES`, plus CloneForge's own signature-level
   `com.arj.cloneforge.permission.INSTALL_RESULT` guard for its internal
@@ -103,7 +142,7 @@ local pass is never read as a device pass.
 
 ## Rust status
 
-No Rust component ships in 1.0.0 and no Rust/Java benchmark has been run.
+No Rust component ships in 1.0.1 and no Rust/Java benchmark has been run.
 No speed or memory figure is claimed for either language. See
 [RUST_ASSESSMENT.md](RUST_ASSESSMENT.md), including the hand-written
 parser trigger that has already fired.
@@ -120,7 +159,9 @@ parser trigger that has already fired.
 - Custom clone icon on a real phone (pick, preview, launcher mask
   appearance, split clone, rebuild reuse), picked `.apks` bundle
   import, document pickers for extraction and registry export/import,
-  rotation, and process death. Split-set clone install/launch itself
+  rotation, and process death (including restart/process death during
+  install confirmation; orphan recovery above is local evidence only).
+  Split-set clone install/launch itself
   is real-phone verified (2026-12-17).
 - Rust/Java benchmark and peak-memory measurement on a real device.
 
@@ -128,7 +169,9 @@ parser trigger that has already fired.
 
 `GUIDE.md` is bundled inside the APK and `release/SHA256SUMS` covers the
 APK, release notes, and icon. The prepared APK was rebuilt after
-split-set cloning and its checksums verified. Any later source or
-bundled-documentation edit makes it stale and requires a rebuild.
+split-set cloning and its checksums verified, but later source and
+bundled-documentation edits (including the fresh7 fixes above) have
+made it stale: it does not contain the current source or `GUIDE.md`
+and requires a rebuild before any release.
 Prepared is not published. No Rust component ships; that status is
 unchanged.

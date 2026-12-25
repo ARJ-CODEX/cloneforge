@@ -31,7 +31,7 @@ Requirements: an Android phone or tablet running Android 8.0 (API 26) or
 newer, with enough free storage for the clone (roughly the size of the
 original app, twice over during preparation).
 
-1. Download `CloneForge-1.0.0-android.apk` from the official A.R.J release
+1. Download `CloneForge-1.0.1-android.apk` from the official A.R.J release
    and verify it against `SHA256SUMS` if you can (see the release notes).
 2. Open the APK. Android asks whether your browser or file manager may
    install apps; allow it for that one app. This is Android's standard
@@ -243,6 +243,15 @@ flags these risks, but it cannot remove them.
   notification channels, and accounts registered with Android belong to a
   package identity. The clone registers its own; links may open the
   original, the clone, or ask you to choose.
+- **Hardcoded provider URIs.** CloneForge rewrites the provider
+  authorities declared in the manifest, but a `content://` URI hardcoded
+  in the app's code (for example
+  `content://com.example.app.provider/...`) still names the original
+  app's authority and is not rewritten. Such a clone may read or write
+  the original app's provider data, be denied access to it, or fail
+  where it uses that URI — the two copies are then not fully separate.
+  If an app depends on its own content provider this way, prefer the
+  sandbox, which keeps the original package identity and signature.
 - **Device and account limits.** Some services limit how many sessions or
   devices one account may use. A clone counts as another installation and
   may trigger those limits or the publisher's terms. You are responsible
@@ -304,6 +313,11 @@ with a spare account before relying on it.
   importing a record does not restore a signing key or clone data.
 - **Remove a clone.** Uninstall it from the launcher or Settings. The
   original app and its data are unaffected.
+- **Remove record vs. clear registry.** **Remove record** in the Clones
+  section deletes that clone's record and its signing key, so a later
+  rebuild cannot update the installed clone. Clearing the whole registry
+  in Settings deletes the records but keeps the keys, so rebuilding the
+  same clone package can still update it.
 - **Storage.** Each clone uses roughly the original app's storage, plus its
   own data. Extracted split sets can be large; delete exports you no longer
   need.
@@ -367,6 +381,20 @@ unchanged.
 Work-profile and secondary-user apps are listed only in their own profile.
 Open CloneForge in the profile where the app is installed. Some system apps
 are hidden because they cannot be cloned safely.
+
+**Building says an earlier install has not finished, or offers to clear an
+unfinished install record.** If the device restarted, or CloneForge was
+closed by Android, while the system install confirmation was waiting, the
+install result may never arrive and the unfinished record would otherwise
+block that clone package. CloneForge checks on startup and when you tap
+**Build and install clone** again: if the clone did install, its record is
+restored automatically. If the earlier install session is gone, was never
+handed to Android, or has been unfinished for over 30 minutes, CloneForge
+offers **Clear and build** — only confirm when no system install prompt for
+that clone is waiting. Clearing removes the unfinished record and its
+staged icon; it does not uninstall anything. An install that is still
+running is never cleared this way: finish or cancel it in the system
+installer first.
 
 **Preparation seems stuck.**
 Large apps take time to rebuild and sign. Keep CloneForge in the foreground

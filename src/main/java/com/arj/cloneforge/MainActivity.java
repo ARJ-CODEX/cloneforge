@@ -23,6 +23,7 @@ import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.graphics.Insets;
 import android.graphics.Matrix;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
@@ -41,10 +42,12 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.DecelerateInterpolator;
 import android.widget.AdapterView;
@@ -71,6 +74,7 @@ import com.arj.cloneforge.core.ApkTransformer;
 import com.arj.cloneforge.core.CloneOptions;
 import com.arj.cloneforge.core.Compatibility;
 import com.arj.cloneforge.core.PackageNames;
+import com.arj.cloneforge.core.PendingInstallRecovery;
 import com.arj.cloneforge.core.ProgressListener;
 import com.arj.cloneforge.core.SandboxState;
 
@@ -100,6 +104,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
@@ -145,6 +150,14 @@ public class MainActivity extends Activity {
     private final List<Future<?>> futures = new ArrayList<Future<?>>();
     private volatile boolean destroyed;
     private volatile boolean buildRunning;
+    // Cache exclusion (F3): build/import/extract jobs register as cache
+    // users before they touch the cache; clearing the cache registers
+    // exclusively. Both registrations are atomic under cacheLock, so a
+    // clear queued on the executor can never delete files of a job that
+    // started after the clear was tapped (and vice versa).
+    private final Object cacheLock = new Object();
+    private int cacheUsers;       // guarded by cacheLock
+    private boolean cacheClearing; // guarded by cacheLock
     private Boolean reducedMotionCache;
     private Set<String> installedPackages;
     private java.util.Map<String, AppItem> appsByPackage;
@@ -168,6 +181,7 @@ public class MainActivity extends Activity {
     private CloneKeyManager keyManager;
 
     private FrameLayout root;
+    private LinearLayout mainPanel;
     private LinearLayout contentRoot;
     private ScrollView scrollView;
     private LinearLayout drawerPanel;
@@ -186,19 +200,61 @@ public class MainActivity extends Activity {
     private int appSort;   // 0 name, 1 size, 2 updated
     private List<AppItem> appsCache;
     private boolean appsLoading;
+    // A forced reload requested while an inventory load is already
+    // running (for example an install result landing mid-load) must
+    // not be dropped: the running load may predate the change, so
+    // one more load runs when it finishes.
+    private boolean appsReloadPending;
 
     private EditorState editor;
     private ProgressBar editorProgress;
     private TextView editorStatus;
     private Button editorBuildButton;
     private Button editorCancelButton;
+    // Latest package-name validation for the open editor, so resetting
+    // the build controls after an install result never re-enables Build
+    // for a package name the editor itself flagged invalid/installed.
+    private boolean editorPackageValid = true;
     private ImageView editorIconPreview;
     private TextView editorIconStatus;
     private Button editorIconResetButton;
-    private final AtomicBoolean buildCancel = new AtomicBoolean(false);
-    private final AtomicBoolean extractCancel = new AtomicBoolean(false);
+    // Per-build cancel token, replaced by every startBuild: a shared
+    // flag reset by the next build revived a cancelled build whose
+    // thread had not yet noticed the cancellation (and its stale UI
+    // callbacks then touched the next editor/build). Only the token
+    // captured by a build may cancel or finish that build.
+    private volatile AtomicBoolean buildCancel = new AtomicBoolean(false);
+    private volatile EditorState buildingEditor;
+    // Install correlation: the editor/package/fingerprint a committed
+    // install session belongs to. A result for any other clone (or
+    // for an editor the user has since left, replaced, or edited)
+    // must never close or rewrite the editor currently open.
+    private volatile EditorState awaitingInstallEditor;
+    private volatile String awaitingInstallPackage;
+    private volatile String awaitingInstallFingerprint;
+    // Session id of the awaiting install, recorded before commit;
+    // 0 until known. A result carrying a different session id is a
+    // stale session for the same package and must not clear or
+    // apply to the awaiting editor.
+    private volatile int awaitingInstallSessionId;
+    private volatile AtomicBoolean extractCancel = new AtomicBoolean(false);
+    private volatile AtomicBoolean importCancel = new AtomicBoolean(false);
+    // Job generations: the cancel flags above are shared, so a cancelled
+    // inspect/import/extract whose thread is still finishing must not
+    // act on (or be revived by) the next job resetting the shared flag.
+    // Only the latest generation may open the editor / finish an export.
+    private final AtomicInteger importSeq = new AtomicInteger(0);
+    private final AtomicInteger extractSeq = new AtomicInteger(0);
+    private volatile boolean extractRunning;
     private AppItem pendingExtract;
     private AlertDialog progressDialog;
+    // Generation of the current progress dialog. A superseded job's
+    // queued update/dismiss must not rewrite or dismiss the dialog
+    // of the job that replaced it.
+    private int progressDialogGen;
+    // Generation of the latest custom-icon pick; a slow decode must
+    // not overwrite a newer pick or undo a reset to original icon.
+    private final AtomicInteger iconPickSeq = new AtomicInteger(0);
     private TextView progressDialogText;
     private ProgressBar progressDialogBar;
     private OnBackInvokedCallback backCallback;
@@ -284,6 +340,41 @@ public class MainActivity extends Activity {
                     || !removed.equals(initialRemoved);
         }
 
+        /** Immutable-enough copy for a build: editor fields keep
+         *  mutating on the UI thread while the build runs, and the
+         *  build must sign/install/record exactly what was submitted,
+         *  not whatever the fields contain when it reaches each stage. */
+        EditorState copyForBuild() {
+            EditorState c = new EditorState();
+            c.sourceFile = sourceFile;
+            c.sourceKind = sourceKind;
+            c.splitFiles = splitFiles == null ? null
+                    : new ArrayList<File>(splitFiles);
+            c.info = info;
+            c.attempt = attempt;
+            c.label = label;
+            c.badge = badge;
+            c.clonePackage = clonePackage;
+            c.harden = harden;
+            c.removed.addAll(removed);
+            c.prefill = prefill;
+            c.customIconPng = customIconPng;
+            c.customIconBitmap = customIconBitmap;
+            c.customIconMissing = customIconMissing;
+            c.splitInstalled = splitInstalled;
+            c.dangerousPermissions.addAll(dangerousPermissions);
+            return c;
+        }
+
+        /** Submitted-state fingerprint for install-result correlation. */
+        String fingerprint() {
+            java.util.List<String> sortedRemoved =
+                    new ArrayList<String>(removed);
+            Collections.sort(sortedRemoved);
+            return label + "\n" + badge + "\n" + clonePackage + "\n"
+                    + harden + "\n" + iconHash() + "\n" + sortedRemoved;
+        }
+
         void snapshotInitial() {
             initialLabel = label;
             initialBadge = badge;
@@ -316,6 +407,10 @@ public class MainActivity extends Activity {
             int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS,
                     PackageInstaller.STATUS_FAILURE);
             String message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+            String resultPackage = intent.getStringExtra(
+                    PackageInstaller.EXTRA_PACKAGE_NAME);
+            int resultSessionId = intent.getIntExtra(
+                    PackageInstaller.EXTRA_SESSION_ID, -1);
             if (message == null || message.length() == 0) {
                 message = InstallStatusReceiver.describe(status);
             }
@@ -323,6 +418,8 @@ public class MainActivity extends Activity {
             // registry, so this is a real file read, not a stamp hit.
             final int resultStatus = status;
             final String resultMessage = message;
+            final String resultPkg = resultPackage;
+            final int resultSession = resultSessionId;
             submit(new Runnable() {
                 @Override public void run() {
                     registry.load();
@@ -331,22 +428,102 @@ public class MainActivity extends Activity {
                             appsCache = null;
                             installedPackages = null;
                             appsByPackage = null;
+                            boolean sessionKnownMatch = resultSession > 0
+                                    && awaitingInstallSessionId > 0
+                                    && resultSession
+                                            == awaitingInstallSessionId;
+                            boolean sessionMismatch = resultSession > 0
+                                    && awaitingInstallSessionId > 0
+                                    && resultSession
+                                            != awaitingInstallSessionId;
+                            // Package match alone is not identity: a
+                            // stale session for the same package (an
+                            // abandoned orphan resolving after a
+                            // rebuild committed) must not clear the
+                            // awaiting state or close the editor. An
+                            // unknown-session result arriving while a
+                            // build still runs is likewise not
+                            // claimed; the committed build's own
+                            // result resolves the editor.
+                            boolean matchesAwaiting = resultPkg != null
+                                    && resultPkg.equals(awaitingInstallPackage)
+                                    && !sessionMismatch
+                                    && (sessionKnownMatch || !buildRunning);
+                            boolean appliesToEditor = matchesAwaiting
+                                    && (!buildRunning || sessionKnownMatch)
+                                    && editorOpen
+                                    && editor != null
+                                    && editor == awaitingInstallEditor
+                                    && editor.fingerprint().equals(
+                                            awaitingInstallFingerprint);
+                            // Capture before clearing: the edited-editor
+                            // case below still needs to know this result
+                            // belonged to the editor that is open.
+                            EditorState awaitingEditor = awaitingInstallEditor;
+                            if (matchesAwaiting) {
+                                // This install is resolved; a later
+                                // commit records its own awaiting state.
+                                awaitingInstallEditor = null;
+                                awaitingInstallPackage = null;
+                                awaitingInstallFingerprint = null;
+                                awaitingInstallSessionId = 0;
+                            }
+                            if (!appliesToEditor) {
+                                // The same editor is still open but was
+                                // edited while the installer waited, so
+                                // its fingerprint no longer matches the
+                                // submitted state (F2). The result must
+                                // not close the editor or discard those
+                                // edits, but the build controls belong
+                                // to this editor and no build is running:
+                                // reset them, or Build stays disabled
+                                // and Cancel stays visible yet dead
+                                // (its build already committed). A
+                                // different editor, or a newer build
+                                // already running, keeps its own
+                                // controls untouched.
+                                boolean editedAwaitingEditor = matchesAwaiting
+                                        && !buildRunning
+                                        && editorOpen
+                                        && editor != null
+                                        && editor == awaitingEditor;
+                                if (editedAwaitingEditor) {
+                                    resetEditorBuildControls(editor);
+                                    setEditorStatus(resultStatus
+                                            == PackageInstaller.STATUS_SUCCESS
+                                            ? "Clone installed successfully. "
+                                                    + "Your later edits were "
+                                                    + "kept and are not "
+                                                    + "installed yet; build "
+                                                    + "again to apply them."
+                                            : resultMessage
+                                                    + " Your edits were kept.",
+                                            resultStatus
+                                                    != PackageInstaller
+                                                            .STATUS_SUCCESS);
+                                }
+                                // Result of an earlier committed install
+                                // while a different build is running or
+                                // a different editor is open (or none):
+                                // report it, but never clear the current
+                                // build's busy guard, delete the open
+                                // editor's source, or jump sections.
+                                toast(resultStatus
+                                        == PackageInstaller.STATUS_SUCCESS
+                                        ? "Clone installed successfully."
+                                        : resultMessage);
+                                loadAppsAsync(true);
+                                return;
+                            }
                             if (resultStatus == PackageInstaller.STATUS_SUCCESS) {
                                 toast("Clone installed successfully.");
-                                buildRunning = false;
                                 leaveEditorCleanup();
                                 showSection("Clones");
                                 loadAppsAsync(true);
                             } else {
-                                buildRunning = false;
                                 setEditorStatus(resultMessage, true);
                                 toast(resultMessage);
-                                if (editorBuildButton != null) {
-                                    editorBuildButton.setEnabled(true);
-                                }
-                                if (editorCancelButton != null) {
-                                    editorCancelButton.setVisibility(View.GONE);
-                                }
+                                resetEditorBuildControls(editor);
                             }
                         }
                     });
@@ -378,11 +555,30 @@ public class MainActivity extends Activity {
         window.setStatusBarColor(Ui.BLACK);
         window.setNavigationBarColor(Ui.BLACK);
         window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+        // Edge-to-edge (F1): targetSdk 35 enforces it on Android 15/16,
+        // so the content draws behind the status/navigation bars and
+        // must pad itself by the window insets (see buildShell) or the
+        // top bar sits under the status bar, the bottom of the screen
+        // under the navigation bar, and the package field under the
+        // keyboard. Opt in explicitly on every API level so the inset
+        // padding is the single source of truth and is never doubled
+        // by the system fitting the decor: setDecorFitsSystemWindows
+        // exists from API 30; below that the layout system-ui flags
+        // (API 16+) give the same behind-the-bars layout on minSdk 26.
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false);
+        } else {
+            window.getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
 
         buildShell();
         registerInstallReceiver();
         registerPredictiveBack();
         showSection(section);
+        reconcilePendingInstallsAsync();
         cleanupStaleCacheAsync();
         loadAppsAsync(false);
     }
@@ -412,6 +608,9 @@ public class MainActivity extends Activity {
         destroyed = true;
         buildCancel.set(true);
         extractCancel.set(true);
+        importCancel.set(true);
+        importSeq.incrementAndGet();
+        extractSeq.incrementAndGet();
         List<Future<?>> pending;
         synchronized (futures) {
             pending = new ArrayList<Future<?>>(futures);
@@ -527,12 +726,15 @@ public class MainActivity extends Activity {
      * build in progress) the user confirms discarding first.
      */
     private void requestLeaveEditor(final Runnable after) {
-        if (!editorOpen || editor == null || (!editor.isDirty() && !buildRunning)) {
+        final boolean thisEditorBuilding = buildRunning
+                && buildingEditor == editor;
+        if (!editorOpen || editor == null
+                || (!editor.isDirty() && !thisEditorBuilding)) {
             leaveEditorCleanup();
             after.run();
             return;
         }
-        String message = buildRunning
+        String message = thisEditorBuilding
                 ? "A clone build is in progress. Leaving now cancels the build "
                         + "and discards your unsaved editor changes."
                 : "You have unsaved changes in the clone editor. "
@@ -540,7 +742,7 @@ public class MainActivity extends Activity {
         dialog("Discard unsaved changes?", message)
                 .setPositiveButton("Discard", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
-                        if (buildRunning) buildCancel.set(true);
+                        if (thisEditorBuilding) buildCancel.set(true);
                         leaveEditorCleanup();
                         after.run();
                     }
@@ -552,6 +754,7 @@ public class MainActivity extends Activity {
     /** Drops editor state and its imported-APK cache copy, if any. */
     private void leaveEditorCleanup() {
         editorOpen = false;
+        iconPickSeq.incrementAndGet();
         if (editor != null && "file".equals(editor.sourceKind)
                 && editor.sourceFile != null) {
             final File imported = editor.sourceFile;
@@ -620,9 +823,9 @@ public class MainActivity extends Activity {
         root.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         root.setBackgroundColor(Ui.BLACK);
 
-        LinearLayout main = new LinearLayout(this);
-        main.setOrientation(LinearLayout.VERTICAL);
-        main.setBackground(Ui.gloss(this, 0xFF121216, Ui.BLACK, 0, 0f));
+        mainPanel = new LinearLayout(this);
+        mainPanel.setOrientation(LinearLayout.VERTICAL);
+        mainPanel.setBackground(Ui.gloss(this, 0xFF121216, Ui.BLACK, 0, 0f));
 
         // Top bar
         LinearLayout topBar = new LinearLayout(this);
@@ -658,11 +861,12 @@ public class MainActivity extends Activity {
         refresh.setGravity(Gravity.CENTER);
         refresh.setBackground(Ui.pressable(this, Ui.SURFACE, Ui.SURFACE2, Ui.STROKE, 12f));
         refresh.setContentDescription("Refresh");
+        refresh.setFocusable(true);
         refresh.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { refreshAll(); }
         });
         topBar.addView(refresh, new LinearLayout.LayoutParams(Ui.dp(this, 52), Ui.dp(this, 52)));
-        main.addView(topBar, new LinearLayout.LayoutParams(
+        mainPanel.addView(topBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // Thin gold-red accent line under the top bar.
@@ -674,7 +878,7 @@ public class MainActivity extends Activity {
         redLine.setBackgroundColor(Ui.RED);
         accent.addView(goldLine, new LinearLayout.LayoutParams(0, Ui.dp(this, 3), 3f));
         accent.addView(redLine, new LinearLayout.LayoutParams(0, Ui.dp(this, 3), 1f));
-        main.addView(accent);
+        mainPanel.addView(accent);
 
         scrollView = new ScrollView(this);
         scrollView.setFillViewport(true);
@@ -683,9 +887,9 @@ public class MainActivity extends Activity {
         contentRoot.setPadding(Ui.dp(this, 16), Ui.dp(this, 10), Ui.dp(this, 16), Ui.dp(this, 28));
         scrollView.addView(contentRoot, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        main.addView(scrollView, new LinearLayout.LayoutParams(
+        mainPanel.addView(scrollView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        root.addView(main, new FrameLayout.LayoutParams(
+        root.addView(mainPanel, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         // Scrim + drawer
@@ -709,7 +913,80 @@ public class MainActivity extends Activity {
         drawerPanel.setVisibility(View.INVISIBLE);
         root.addView(drawerPanel);
 
+        // Edge-to-edge insets (F1): pad the main panel and the drawer
+        // content by the system-bar / display-cutout / IME insets so
+        // nothing interactive draws under the status bar, navigation
+        // bar, cutout, or keyboard. The root and scrim stay full-bleed
+        // (their black background fills behind the bars), and the
+        // drawer background still reaches the screen edges; only its
+        // content padding grows. Bottom padding on mainPanel shrinks
+        // the scroll viewport above the keyboard, so the focused
+        // field (for example the clone package name) can scroll into
+        // view instead of hiding under the IME.
+        root.setOnApplyWindowInsetsListener(
+                new View.OnApplyWindowInsetsListener() {
+                    @Override
+                    public WindowInsets onApplyWindowInsets(View v,
+                                                            WindowInsets insets) {
+                        applyWindowInsets(insets);
+                        return insets;
+                    }
+                });
+
         setContentView(root);
+        root.requestApplyInsets();
+    }
+
+    /**
+     * Applies system-bar, display-cutout and IME insets as padding.
+     * API 30+ uses the typed insets (WindowInsets.Type / getInsets /
+     * Insets are API 30/30/29, so they stay behind the SDK guard);
+     * API 26-29 uses the legacy system-window insets plus the display
+     * cutout safe insets (getDisplayCutout is API 28, guarded). No
+     * API above 26 is touched unguarded.
+     */
+    private void applyWindowInsets(WindowInsets insets) {
+        int left;
+        int top;
+        int right;
+        int bottom;
+        if (Build.VERSION.SDK_INT >= 30) {
+            Insets bars = insets.getInsets(
+                    WindowInsets.Type.systemBars()
+                            | WindowInsets.Type.displayCutout());
+            Insets ime = insets.getInsets(WindowInsets.Type.ime());
+            left = bars.left;
+            top = bars.top;
+            right = bars.right;
+            // The keyboard covers the navigation bar area: pad by
+            // whichever reaches higher, never both added together.
+            bottom = Math.max(bars.bottom, ime.bottom);
+        } else {
+            left = insets.getSystemWindowInsetLeft();
+            top = insets.getSystemWindowInsetTop();
+            right = insets.getSystemWindowInsetRight();
+            bottom = insets.getSystemWindowInsetBottom();
+            if (Build.VERSION.SDK_INT >= 28) {
+                DisplayCutout cutout = insets.getDisplayCutout();
+                if (cutout != null) {
+                    left = Math.max(left, cutout.getSafeInsetLeft());
+                    top = Math.max(top, cutout.getSafeInsetTop());
+                    right = Math.max(right, cutout.getSafeInsetRight());
+                    bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                }
+            }
+        }
+        if (mainPanel != null) {
+            mainPanel.setPadding(left, top, right, bottom);
+        }
+        if (drawerPanel != null) {
+            // Base drawer padding (18/22/18/18 dp, see buildDrawer)
+            // plus the insets on every side.
+            drawerPanel.setPadding(Ui.dp(this, 18) + left,
+                    Ui.dp(this, 22) + top,
+                    Ui.dp(this, 18) + right,
+                    Ui.dp(this, 18) + bottom);
+        }
     }
 
     private LinearLayout buildDrawer() {
@@ -813,7 +1090,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         drawer.addView(Ui.divider(this));
-        drawer.addView(Ui.text(this, "Version 1.0.0 · Fully local · No network",
+        drawer.addView(Ui.text(this, "Version 1.0.1 · Fully local · No network",
                 12f, Ui.FAINT, false));
         return drawer;
     }
@@ -1052,9 +1329,37 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    /**
+     * Dialog builder that keeps dialogs inside the system bars and
+     * above the keyboard (F1): unlike the activity, a floating dialog
+     * opts back into decor fitting on API 30+ (setDecorFitsSystemWindows
+     * is API 30, guarded), and adjustResize keeps its input field and
+     * buttons reachable when the IME opens. Builder.show() routes
+     * through create(), so every dialog() call site gets this.
+     */
+    private final class DialogBuilder extends AlertDialog.Builder {
+        DialogBuilder() {
+            super(MainActivity.this,
+                    android.R.style.Theme_Material_Dialog_Alert);
+        }
+
+        @Override
+        public AlertDialog create() {
+            AlertDialog dialog = super.create();
+            Window window = dialog.getWindow();
+            if (window != null) {
+                if (Build.VERSION.SDK_INT >= 30) {
+                    window.setDecorFitsSystemWindows(true);
+                }
+                window.setSoftInputMode(
+                        WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+            }
+            return dialog;
+        }
+    }
+
     private AlertDialog.Builder dialog(String title, String message) {
-        AlertDialog.Builder b = new AlertDialog.Builder(this,
-                android.R.style.Theme_Material_Dialog_Alert);
+        AlertDialog.Builder b = new DialogBuilder();
         b.setTitle(title);
         if (message != null) b.setMessage(message);
         return b;
@@ -1076,9 +1381,11 @@ public class MainActivity extends Activity {
         dialog(title, message).setPositiveButton("OK", null).show();
     }
 
-    private void showProgressDialog(String title, final AtomicBoolean cancelFlag) {
-        if (destroyed || isFinishing()) return;
-        dismissProgressDialog();
+    /** Shows a progress dialog; returns its generation token. */
+    private int showProgressDialog(String title, final AtomicBoolean cancelFlag) {
+        if (destroyed || isFinishing()) return -1;
+        dismissProgressDialogNow();
+        final int gen = ++progressDialogGen;
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(Ui.dp(this, 22), Ui.dp(this, 16), Ui.dp(this, 22), Ui.dp(this, 8));
@@ -1101,11 +1408,14 @@ public class MainActivity extends Activity {
                 })
                 .create();
         progressDialog.show();
+        return gen;
     }
 
-    private void updateProgressDialog(final int percent, final String message) {
+    private void updateProgressDialog(final int gen, final int percent,
+                                      final String message) {
         runUi(new Runnable() {
             @Override public void run() {
+                if (gen != progressDialogGen) return;
                 if (progressDialogText != null && message != null) {
                     progressDialogText.setText(message);
                 }
@@ -1117,15 +1427,24 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void dismissProgressDialog() {
+    /** Dismisses only the dialog of generation {@code gen}: a stale
+     *  job finishing late must not dismiss its replacement's dialog. */
+    private void dismissProgressDialog(final int gen) {
         runUi(new Runnable() {
             @Override public void run() {
-                if (progressDialog != null && progressDialog.isShowing()) {
-                    progressDialog.dismiss();
-                }
-                progressDialog = null;
+                if (gen != progressDialogGen) return;
+                dismissProgressDialogNow();
             }
         });
+    }
+
+    private void dismissProgressDialogNow() {
+        if (progressDialog != null && progressDialog.isShowing()) {
+            progressDialog.dismiss();
+        }
+        progressDialog = null;
+        progressDialogText = null;
+        progressDialogBar = null;
     }
 
     private static long dirSize(File dir) {
@@ -1165,8 +1484,9 @@ public class MainActivity extends Activity {
                     boolean stale = name.startsWith("clone-unsigned")
                             || name.startsWith("clone-signed")
                             || name.equals("imported.apk")
-                            || name.equals("imported.apk.tmp")
-                            || name.equals("extract-staging.tmp");
+                            || (name.startsWith("imported-")
+                                    && name.endsWith(".apk.tmp"))
+                            || name.startsWith("extract-staging");
                     if (stale && f.isFile() && f.lastModified() < cutoff) f.delete();
                     // Split-set build output and extracted .apks bundles
                     // live in per-job directories; a killed process can
@@ -1180,6 +1500,63 @@ public class MainActivity extends Activity {
                 }
             }
         });
+    }
+
+    /**
+     * Restores the open editor's build controls to their idle state:
+     * Build enabled only for a buildable editor (not a lone split, a
+     * currently valid package name, no build running), Cancel and
+     * progress hidden. Used after an install result resolves — including
+     * when the editor was edited while waiting (F2) — so the controls
+     * never stay disabled/dead for an editor that is still open.
+     */
+    private void resetEditorBuildControls(EditorState st) {
+        if (editorBuildButton != null) {
+            editorBuildButton.setEnabled(!buildRunning
+                    && editorPackageValid && !isLoneSplit(st));
+        }
+        if (editorCancelButton != null) {
+            editorCancelButton.setVisibility(View.GONE);
+        }
+        if (editorProgress != null) {
+            editorProgress.setVisibility(View.GONE);
+        }
+    }
+
+    /** Registers a cache-using job (build/import/extract) atomically;
+     *  false while a cache clear is registered, so the job must wait
+     *  instead of racing the deletion (F3). Pair with endCacheUse(). */
+    private boolean beginCacheUse() {
+        synchronized (cacheLock) {
+            if (cacheClearing) return false;
+            cacheUsers++;
+            return true;
+        }
+    }
+
+    private void endCacheUse() {
+        synchronized (cacheLock) {
+            if (cacheUsers > 0) cacheUsers--;
+        }
+    }
+
+    /** Registers a cache clear exclusively and atomically; false while
+     *  any cache-using job is registered or a clear is already
+     *  registered. Checking buildRunning/extractRunning at tap time was
+     *  not enough: the clear runs later on the executor, and a build or
+     *  import started in between lost its cache files (F3). */
+    private boolean beginCacheClear() {
+        synchronized (cacheLock) {
+            if (cacheClearing || cacheUsers > 0) return false;
+            cacheClearing = true;
+            return true;
+        }
+    }
+
+    private void endCacheClear() {
+        synchronized (cacheLock) {
+            cacheClearing = false;
+        }
     }
 
     /**
@@ -1338,7 +1715,10 @@ public class MainActivity extends Activity {
     // ---------------------------------------------------------------- app inventory
 
     private void loadAppsAsync(final boolean force) {
-        if (appsLoading) return;
+        if (appsLoading) {
+            if (force) appsReloadPending = true;
+            return;
+        }
         if (appsCache != null && !force) return;
         appsLoading = true;
         boolean submitted = submit(new Runnable() {
@@ -1500,14 +1880,22 @@ public class MainActivity extends Activity {
                         restrictionUnknownSourcesCache = unknownFinal;
                         if (!editorOpen && !detailOpen
                                 && ("Dashboard".equals(section) || "Apps".equals(section)
+                                || "Clones".equals(section)
                                 || "Extract".equals(section) || "Sandbox".equals(section))) {
                             showSection(section);
+                        }
+                        if (appsReloadPending) {
+                            appsReloadPending = false;
+                            loadAppsAsync(true);
                         }
                     }
                 });
             }
         });
-        if (!submitted) appsLoading = false;
+        if (!submitted) {
+            appsLoading = false;
+            appsReloadPending = false;
+        }
     }
 
     private static boolean hasNativeLibs(String dir) {
@@ -2095,8 +2483,10 @@ public class MainActivity extends Activity {
             return;
         }
         final boolean splitSet = files.size() > 1;
-        buildCancel.set(false);
-        showProgressDialog("Inspecting " + item.label, buildCancel);
+        final int seq = importSeq.incrementAndGet();
+        final AtomicBoolean jobCancel = new AtomicBoolean(false);
+        importCancel = jobCancel;
+        final int dialogGen = showProgressDialog("Inspecting " + item.label, jobCancel);
         submit(new Runnable() {
             @Override public void run() {
                 try {
@@ -2113,22 +2503,23 @@ public class MainActivity extends Activity {
                     }
                     final Set<String> dangerous =
                             computeDangerousPermissions(info.permissions);
-                    if (buildCancel.get()) {
-                        dismissProgressDialog();
+                    if (jobCancel.get() || seq != importSeq.get()) {
+                        dismissProgressDialog(dialogGen);
                         return;
                     }
-                    dismissProgressDialog();
+                    dismissProgressDialog(dialogGen);
                     runUi(new Runnable() {
                         @Override public void run() {
+                            if (seq != importSeq.get()) return;
                             openCloneEditor(files.get(0), "installed", info, prefill,
                                     splitSet, dangerous, splitFiles);
                         }
                     });
                 } catch (final Exception e) {
-                    dismissProgressDialog();
+                    dismissProgressDialog(dialogGen);
                     runUi(new Runnable() {
                         @Override public void run() {
-                            if (!buildCancel.get()) {
+                            if (!jobCancel.get() && seq == importSeq.get()) {
                                 infoDialog("Inspection failed",
                                         "CloneForge could not read this "
                                                 + (splitSet ? "split APK set" : "APK")
@@ -2186,15 +2577,35 @@ public class MainActivity extends Activity {
     }
 
     private void handlePickedApk(final Uri uri) {
-        buildCancel.set(false);
-        showProgressDialog("Importing APK", buildCancel);
-        submit(new Runnable() {
+        // The import copies into the cache: register as a cache user
+        // before touching it, or a queued cache clear could delete the
+        // imported APK/bundle mid-import (F3). Released exactly once:
+        // on failure here, or in the UI hand-off after the editor has
+        // opened on the imported files (clearing keeps an open
+        // editor's source, but only once the editor exists).
+        if (!beginCacheUse()) {
+            toast("Wait for the cache to finish clearing, then pick "
+                    + "the file again.");
+            return;
+        }
+        final AtomicBoolean cacheUseHeld = new AtomicBoolean(true);
+        final Runnable releaseCacheUse = new Runnable() {
+            @Override public void run() {
+                if (cacheUseHeld.compareAndSet(true, false)) endCacheUse();
+            }
+        };
+        final int seq = importSeq.incrementAndGet();
+        final AtomicBoolean jobCancel = new AtomicBoolean(false);
+        importCancel = jobCancel;
+        final int dialogGen = showProgressDialog("Importing APK", jobCancel);
+        boolean submitted = submit(new Runnable() {
             @Override public void run() {
                 // Copy to a temp name first: writing straight to
                 // imported.apk truncated the previous import before the
                 // new one was known good, and a cancelled copy left a
                 // partial APK where a complete one had been.
-                File tmp = new File(getCacheDir(), "imported.apk.tmp");
+                File tmp = new File(getCacheDir(),
+                        "imported-" + System.nanoTime() + ".apk.tmp");
                 final File dest = new File(getCacheDir(), "imported.apk");
                 // Set only on the .apks bundle path; cleaned up on any
                 // failure so a rejected bundle leaves no extracted set.
@@ -2224,17 +2635,25 @@ public class MainActivity extends Activity {
                     if (declaredSize > MAX_APK_BYTES) {
                         throw new IOException("This file is larger than the 1.5 GB safety limit.");
                     }
+                    if (declaredSize > 0 && getCacheDir().getUsableSpace()
+                            < declaredSize + 16L * 1024L * 1024L) {
+                        throw new IOException("Not enough free storage to "
+                                + "copy this file into the cache. Free some "
+                                + "space and try again.");
+                    }
                     InputStream in = getContentResolver().openInputStream(uri);
                     if (in == null) throw new IOException("Could not open the selected file.");
-                    copyStream(in, new FileOutputStream(tmp), declaredSize, buildCancel,
+                    copyStream(in, new FileOutputStream(tmp), declaredSize, jobCancel,
                             new ProgressListener() {
                                 @Override public void onProgress(int percent, String message) {
-                                    updateProgressDialog(percent,
+                                    updateProgressDialog(dialogGen, percent,
                                             "Copying " + "APK into cache… " + percent + "%");
                                 }
                             });
-                    if (buildCancel.get()) throw new IOException("Cancelled.");
-                    updateProgressDialog(-1, "Inspecting " + displayName + "…");
+                    if (jobCancel.get() || seq != importSeq.get()) {
+                        throw new IOException("Cancelled.");
+                    }
+                    updateProgressDialog(dialogGen, -1, "Inspecting " + displayName + "…");
                     if (isApksBundle(tmp)) {
                         // A .apks bundle: no root AndroidManifest.xml,
                         // but .apk entries inside. Extract the whole set
@@ -2270,7 +2689,9 @@ public class MainActivity extends Activity {
                                 : ApkTransformer.inspect(files.get(0));
                         final Set<String> dangerous =
                                 computeDangerousPermissions(info.permissions);
-                        if (buildCancel.get()) throw new IOException("Cancelled.");
+                        if (jobCancel.get() || seq != importSeq.get()) {
+                            throw new IOException("Cancelled.");
+                        }
                         if (!PackageNames.isValid(info.packageName)) {
                             // Fail here so the extracted set is cleaned
                             // up instead of leaking into the cache.
@@ -2280,12 +2701,28 @@ public class MainActivity extends Activity {
                                             ? "." : ": " + info.packageName));
                         }
                         tmp.delete();
-                        dismissProgressDialog();
+                        dismissProgressDialog(dialogGen);
                         final List<File> splitFiles = splitSet ? files : null;
+                        final File bundleDirFinal = bundleDir;
                         runUi(new Runnable() {
                             @Override public void run() {
-                                openCloneEditor(files.get(0), "bundle", info, null,
-                                        splitSet, dangerous, splitFiles);
+                                try {
+                                    if (seq != importSeq.get()) {
+                                        // Superseded import: its extracted
+                                        // set must not leak or open.
+                                        submit(new Runnable() {
+                                            @Override public void run() {
+                                                deleteRecursive(bundleDirFinal);
+                                            }
+                                        });
+                                        return;
+                                    }
+                                    openCloneEditor(files.get(0), "bundle",
+                                            info, null, splitSet, dangerous,
+                                            splitFiles);
+                                } finally {
+                                    releaseCacheUse.run();
+                                }
                             }
                         });
                         return;
@@ -2293,25 +2730,33 @@ public class MainActivity extends Activity {
                     final ApkInfo info = ApkTransformer.inspect(tmp);
                     final Set<String> dangerous =
                             computeDangerousPermissions(info.permissions);
-                    if (buildCancel.get()) throw new IOException("Cancelled.");
+                    if (jobCancel.get() || seq != importSeq.get()) {
+                        throw new IOException("Cancelled.");
+                    }
                     dest.delete();
                     if (!tmp.renameTo(dest)) {
                         throw new IOException("Could not store the imported APK.");
                     }
-                    dismissProgressDialog();
+                    dismissProgressDialog(dialogGen);
                     runUi(new Runnable() {
                         @Override public void run() {
-                            openCloneEditor(dest, "file", info, null, false,
-                                    dangerous, null);
+                            try {
+                                if (seq != importSeq.get()) return;
+                                openCloneEditor(dest, "file", info, null,
+                                        false, dangerous, null);
+                            } finally {
+                                releaseCacheUse.run();
+                            }
                         }
                     });
                 } catch (final Exception e) {
+                    releaseCacheUse.run();
                     tmp.delete();
                     if (bundleDir != null) deleteRecursive(bundleDir);
-                    dismissProgressDialog();
+                    dismissProgressDialog(dialogGen);
                     runUi(new Runnable() {
                         @Override public void run() {
-                            if (!buildCancel.get()) {
+                            if (!jobCancel.get() && seq == importSeq.get()) {
                                 infoDialog("Import failed", safeMessage(e));
                             }
                         }
@@ -2319,6 +2764,11 @@ public class MainActivity extends Activity {
                 }
             }
         });
+        if (!submitted) {
+            releaseCacheUse.run();
+            dismissProgressDialog(dialogGen);
+            toast("Import could not start. Try again.");
+        }
     }
 
     /**
@@ -2554,6 +3004,9 @@ public class MainActivity extends Activity {
         editorIconResetButton = Ui.button(this, "Use original icon", false);
         editorIconResetButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
+                // Invalidate any icon decode still in flight, or it
+                // would re-apply the icon the user just reset.
+                iconPickSeq.incrementAndGet();
                 st.customIconPng = null;
                 st.customIconBitmap = null;
                 st.customIconMissing = false;
@@ -2589,13 +3042,14 @@ public class MainActivity extends Activity {
                         && (st.prefill == null || !candidate.equals(st.prefill.clonePackage))) {
                     error = "A package with this name is already installed.";
                 }
+                editorPackageValid = error == null;
                 if (error == null) {
                     packageStatus.setText("✓ Package name is available.");
                     packageStatus.setTextColor(Ui.GREEN);
                     // A lone split never builds, whatever the package
                     // name: there is no base APK to clone.
                     if (editorBuildButton != null) {
-                        editorBuildButton.setEnabled(!isLoneSplit(st));
+                        editorBuildButton.setEnabled(!buildRunning && !isLoneSplit(st));
                     }
                 } else {
                     packageStatus.setText("⚠ " + error);
@@ -2680,6 +3134,7 @@ public class MainActivity extends Activity {
                         + "asks you to confirm installation. Nothing leaves this device.");
         buildCard.addView(editorStatus);
         editorBuildButton = Ui.button(this, "Build and install clone", true);
+        editorBuildButton.setEnabled(!buildRunning && !isLoneSplit(st));
         editorBuildButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
                 st.label = Ui.trim(labelInput.getText().toString(), 80);
@@ -2694,9 +3149,11 @@ public class MainActivity extends Activity {
         });
         buildCard.addView(editorBuildButton);
         editorCancelButton = Ui.dangerButton(this, "Cancel build");
-        editorCancelButton.setVisibility(View.GONE);
+        editorCancelButton.setVisibility(buildRunning
+                && buildingEditor == st ? View.VISIBLE : View.GONE);
         editorCancelButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
+                if (buildingEditor != st) return;
                 buildCancel.set(true);
                 setEditorStatus("Cancelling…", false);
             }
@@ -2768,6 +3225,7 @@ public class MainActivity extends Activity {
     private void handlePickedIcon(final Uri uri) {
         final EditorState st = editor;
         if (st == null || !editorOpen) return;
+        final int pickSeq = iconPickSeq.incrementAndGet();
         submit(new Runnable() {
             @Override public void run() {
                 try {
@@ -2787,6 +3245,17 @@ public class MainActivity extends Activity {
                             && sample < 64) {
                         sample *= 2;
                     }
+                    // A 20 MB file can still declare enormous dimensions
+                    // (a tiny compressed panorama/bomb): the loop above
+                    // stops when either side is small, so a 100000x512
+                    // image would decode at full size and OOM. Bound the
+                    // decoded pixel count regardless of aspect ratio.
+                    while (sample < 1024
+                            && (long) (bounds.outWidth / sample)
+                                    * (bounds.outHeight / sample)
+                                    > 4L * 1024L * 1024L) {
+                        sample *= 2;
+                    }
                     BitmapFactory.Options opts = new BitmapFactory.Options();
                     opts.inSampleSize = sample;
                     Bitmap decoded = BitmapFactory.decodeByteArray(
@@ -2804,7 +3273,8 @@ public class MainActivity extends Activity {
                     }
                     runUi(new Runnable() {
                         @Override public void run() {
-                            if (editor != st || !editorOpen) return;
+                            if (editor != st || !editorOpen
+                                    || pickSeq != iconPickSeq.get()) return;
                             st.customIconPng = png;
                             st.customIconBitmap = square;
                             st.customIconMissing = false;
@@ -2815,6 +3285,8 @@ public class MainActivity extends Activity {
                 } catch (final Exception e) {
                     runUi(new Runnable() {
                         @Override public void run() {
+                            if (editor != st || !editorOpen
+                                    || pickSeq != iconPickSeq.get()) return;
                             toast("Could not use that image: "
                                     + safeMessage(e));
                         }
@@ -2957,7 +3429,12 @@ public class MainActivity extends Activity {
                 ByteArrayOutputStream out = new ByteArrayOutputStream();
                 byte[] buf = new byte[8192];
                 int n;
-                while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                long total = 0;
+                while ((n = in.read(buf)) != -1) {
+                    total += n;
+                    if (total > 4L * 1024L * 1024L) return null;
+                    out.write(buf, 0, n);
+                }
                 return out.toByteArray();
             } finally {
                 in.close();
@@ -2967,21 +3444,31 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void writeStoredCloneIcon(String clonePackage, byte[] png)
+    private File clonePendingIconFile(String clonePackage) {
+        return new File(new File(getFilesDir(), "clone-icons"),
+                clonePackage + ".pending.png");
+    }
+
+    private void writePendingCloneIcon(String clonePackage, byte[] png)
             throws IOException {
-        File file = cloneIconFile(clonePackage);
+        File file = clonePendingIconFile(clonePackage);
         File dir = file.getParentFile();
         if (dir != null && !dir.isDirectory() && !dir.mkdirs()) {
             throw new IOException("Could not store the custom icon.");
         }
-        File tmp = new File(dir, clonePackage + ".png.tmp");
-        FileOutputStream out = new FileOutputStream(tmp);
+        File tmp = new File(dir, clonePackage + ".pending.png.tmp");
         try {
-            out.write(png);
-            out.flush();
-            out.getFD().sync();
-        } finally {
-            out.close();
+            FileOutputStream out = new FileOutputStream(tmp);
+            try {
+                out.write(png);
+                out.flush();
+                out.getFD().sync();
+            } finally {
+                out.close();
+            }
+        } catch (IOException e) {
+            tmp.delete();
+            throw e;
         }
         if (!tmp.renameTo(file)) {
             tmp.delete();
@@ -2989,9 +3476,19 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void deletePendingCloneIcon(String clonePackage) {
+        try {
+            clonePendingIconFile(clonePackage).delete();
+        } catch (Exception ignored) {
+            // Best effort: a leftover pending image is overwritten or
+            // removed on the next build/install result for this clone.
+        }
+    }
+
     private void deleteStoredCloneIcon(String clonePackage) {
         try {
             cloneIconFile(clonePackage).delete();
+            clonePendingIconFile(clonePackage).delete();
         } catch (Exception ignored) {
             // Best effort: a leftover private image is harmless and is
             // overwritten or removed on the next build for this clone.
@@ -3082,7 +3579,35 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void startBuild(final EditorState st) {
+    /** Status update from a build thread: only its own editor. */
+    private void setBuildStatus(final EditorState buildEditor,
+                                final String message, final boolean error) {
+        runUi(new Runnable() {
+            @Override public void run() {
+                if (editor == buildEditor && editorOpen) {
+                    setEditorStatus(message, error);
+                }
+            }
+        });
+    }
+
+    /** Clears the busy guard only if this build is still the current
+     *  one; a cancelled build finishing late must not clear the next
+     *  build's guard. Returns true when it was current. */
+    private boolean finishBuild(AtomicBoolean jobCancel,
+                                EditorState buildEditor) {
+        if (buildCancel != jobCancel) return false;
+        buildRunning = false;
+        if (buildingEditor == buildEditor) buildingEditor = null;
+        return true;
+    }
+
+    private void startBuild(EditorState editorState) {
+        if (buildRunning) {
+            toast("A clone build is already in progress.");
+            return;
+        }
+        final EditorState st = editorState.copyForBuild();
         if (isLoneSplit(st)) {
             toast("A lone split APK cannot be cloned. Clone the installed "
                     + "app or pick a full .apks bundle instead.");
@@ -3093,7 +3618,38 @@ public class MainActivity extends Activity {
             toast(error);
             return;
         }
-        buildCancel.set(false);
+        // The pending install record and staged icon are keyed by clone
+        // package, so a second build of the same package while an
+        // earlier install is still unresolved would overwrite them:
+        // the first result could then register this build's label and
+        // options, promote/delete its icon, or (on failure) delete this
+        // build's record. Reject until the earlier install resolves;
+        // its receiver clears the pending record on success, failure,
+        // and cancellation, after which building again works. The one
+        // exception is an orphaned record whose result can no longer
+        // arrive (restart/process death during confirmation): that
+        // path promotes a provably landed install or offers a
+        // user-confirmed clear, never a silent overwrite.
+        if (hasPendingClone(st.clonePackage)) {
+            handlePendingCloneCollision(editorState, st);
+            return;
+        }
+        // The build writes unsigned/signed clones into the cache:
+        // register before starting so a queued cache clear cannot
+        // delete them mid-build (F3). Released in the build's finally
+        // (or below if the build never starts).
+        if (!beginCacheUse()) {
+            toast("Wait for the cache to finish clearing, then build "
+                    + "again.");
+            return;
+        }
+        // Fresh token per build: never reset a shared flag, or a
+        // cancelled build still finishing would see "not cancelled"
+        // again and resurrect (install its clone, touch this editor).
+        final AtomicBoolean jobCancel = new AtomicBoolean(false);
+        final EditorState buildEditor = editorState;
+        buildCancel = jobCancel;
+        buildingEditor = buildEditor;
         buildRunning = true;
         if (editorBuildButton != null) editorBuildButton.setEnabled(false);
         if (editorCancelButton != null) editorCancelButton.setVisibility(View.VISIBLE);
@@ -3103,7 +3659,7 @@ public class MainActivity extends Activity {
         }
         setEditorStatus("Preparing clone…", false);
 
-        submit(new Runnable() {
+        boolean submitted = submit(new Runnable() {
             @Override public void run() {
                 // Unique per build: a cancelled build finishing late must
                 // not delete the next build's files (shared fixed names
@@ -3113,7 +3669,32 @@ public class MainActivity extends Activity {
                 File unsigned = new File(getCacheDir(), "clone-unsigned" + suffix);
                 File signed = new File(getCacheDir(), "clone-signed" + suffix);
                 File setDir = null;
+                // Whether this build wrote the pending record/icon, and
+                // whether its install session was committed. A failure
+                // after writing pending state but before commit (for
+                // example cancelling while writing the session) gets no
+                // install result, so this build must clear its own
+                // pending state or it would block the package forever.
+                final AtomicBoolean pendingOwned = new AtomicBoolean(false);
+                final AtomicBoolean installCommitted = new AtomicBoolean(false);
                 try {
+                    // Unsigned + signed copies live in the cache at once;
+                    // fail clearly up front instead of mid-transform
+                    // when storage cannot hold both.
+                    long sourceBytes = 0;
+                    if (st.splitFiles != null && st.splitFiles.size() > 1) {
+                        for (File part : st.splitFiles) {
+                            if (part != null) sourceBytes += part.length();
+                        }
+                    } else if (st.sourceFile != null) {
+                        sourceBytes = st.sourceFile.length();
+                    }
+                    if (sourceBytes > 0 && getCacheDir().getUsableSpace()
+                            < sourceBytes * 2L + 16L * 1024L * 1024L) {
+                        throw new IOException("Not enough free storage to "
+                                + "build this clone. Free some space and "
+                                + "try again.");
+                    }
                     CloneOptions options = new CloneOptions();
                     options.originalPackage = st.info.packageName;
                     options.clonePackage = st.clonePackage;
@@ -3145,11 +3726,12 @@ public class MainActivity extends Activity {
                     ProgressListener progress = new ProgressListener() {
                         @Override public void onProgress(final int percent,
                                                          final String message) {
-                            if (buildCancel.get()) {
+                            if (jobCancel.get()) {
                                 throw new RuntimeException("Cancelled by user.");
                             }
                             runUi(new Runnable() {
                                 @Override public void run() {
+                                    if (editor != buildEditor || !editorOpen) return;
                                     if (editorProgress != null) {
                                         editorProgress.setProgress(
                                                 Math.max(0, Math.min(90, percent * 9 / 10)));
@@ -3192,9 +3774,10 @@ public class MainActivity extends Activity {
                             throw new IOException("The rebuilt APK is empty.");
                         }
                     }
-                    if (buildCancel.get()) throw new IOException("Cancelled by user.");
+                    if (jobCancel.get()) throw new IOException("Cancelled by user.");
 
-                    setEditorStatus("Signing with the clone's own key…", false);
+                    setBuildStatus(buildEditor,
+                            "Signing with the clone's own key…", false);
                     CloneKeyManager.KeyMaterial keys = keyManager.getOrCreate(st.clonePackage);
                     // sign() verifies the signed APK once, including
                     // the clone package identity (N2). Every part of a
@@ -3204,7 +3787,7 @@ public class MainActivity extends Activity {
                     if (splitSet) {
                         signedSet = new ArrayList<File>();
                         for (int i = 0; i < unsignedSet.size(); i++) {
-                            if (buildCancel.get()) {
+                            if (jobCancel.get()) {
                                 throw new IOException("Cancelled by user.");
                             }
                             File signedPart = new File(setDir,
@@ -3222,7 +3805,8 @@ public class MainActivity extends Activity {
                                     + (i + 1) * 5 / unsignedSet.size();
                             runUi(new Runnable() {
                                 @Override public void run() {
-                                    if (editorProgress != null) {
+                                    if (editor == buildEditor && editorOpen
+                                            && editorProgress != null) {
                                         editorProgress.setProgress(signingPercent);
                                     }
                                 }
@@ -3235,39 +3819,69 @@ public class MainActivity extends Activity {
                             throw new IOException("Signing produced an empty APK.");
                         }
                     }
-                    if (buildCancel.get()) throw new IOException("Cancelled by user.");
+                    if (jobCancel.get()) throw new IOException("Cancelled by user.");
 
                     runUi(new Runnable() {
                         @Override public void run() {
+                            if (editor != buildEditor || !editorOpen) return;
                             if (editorProgress != null) editorProgress.setProgress(95);
                             setEditorStatus("Waiting for Android install confirmation…", false);
                         }
                     });
-                    savePendingClone(st);
+                    savePendingClone(st, pendingOwned);
+                    // Record exactly which editor/package/submitted
+                    // state this session belongs to before committing,
+                    // so its result can be correlated (see receiver).
+                    awaitingInstallEditor = buildEditor;
+                    awaitingInstallPackage = st.clonePackage;
+                    awaitingInstallFingerprint = st.fingerprint();
+                    awaitingInstallSessionId = 0;
                     if (splitSet) {
-                        installApks(signedSet, st.clonePackage, st.label);
+                        installApks(signedSet, st.clonePackage, st.label,
+                                jobCancel, buildEditor, installCommitted);
                     } else {
                         List<File> single = new ArrayList<File>();
                         single.add(signed);
-                        installApks(single, st.clonePackage, st.label);
+                        installApks(single, st.clonePackage, st.label,
+                                jobCancel, buildEditor, installCommitted);
                     }
                     // Session committed: Android has its own copy now.
-                    buildRunning = false;
+                    finishBuild(jobCancel, buildEditor);
                 } catch (final Exception e) {
-                    buildRunning = false;
+                    final boolean wasCurrent =
+                            finishBuild(jobCancel, buildEditor);
+                    if (pendingOwned.get() && !installCommitted.get()) {
+                        // No session was committed, so no install result
+                        // is coming: clear only this build's pending
+                        // record/icon (never another session's, which
+                        // the savePendingClone guard keeps us from
+                        // having overwritten). Once committed, the
+                        // receiver owns clearing on every result.
+                        clearPendingClone(st.clonePackage);
+                    }
+                    if (awaitingInstallEditor == buildEditor
+                            && st.clonePackage.equals(awaitingInstallPackage)) {
+                        // Commit never happened (or failed): no install
+                        // result is coming for this editor.
+                        awaitingInstallEditor = null;
+                        awaitingInstallPackage = null;
+                        awaitingInstallFingerprint = null;
+                        awaitingInstallSessionId = 0;
+                    }
                     runUi(new Runnable() {
                         @Override public void run() {
-                            if (editorBuildButton != null) {
-                                editorBuildButton.setEnabled(!isLoneSplit(st));
-                            }
-                            if (editorCancelButton != null) {
-                                editorCancelButton.setVisibility(View.GONE);
-                            }
-                            if (editorProgress != null) editorProgress.setVisibility(View.GONE);
-                            String message = buildCancel.get()
+                            String message = jobCancel.get()
                                     ? "Build cancelled. No clone was installed."
                                     : "Build failed: " + safeMessage(e);
-                            setEditorStatus(message, !buildCancel.get());
+                            // A stale (cancelled/superseded) build must
+                            // not re-enable buttons, hide the cancel
+                            // button/progress, or rewrite the status of
+                            // the editor/build that replaced it.
+                            if (wasCurrent && editor == buildEditor
+                                    && editorOpen) {
+                                resetEditorBuildControls(st);
+                                setEditorStatus(message, !jobCancel.get());
+                            }
                             toast(message);
                         }
                     });
@@ -3278,12 +3892,396 @@ public class MainActivity extends Activity {
                     unsigned.delete();
                     signed.delete();
                     if (setDir != null) deleteRecursive(setDir);
+                    endCacheUse();
+                }
+            }
+        });
+        if (!submitted) {
+            finishBuild(jobCancel, buildEditor);
+            endCacheUse();
+            resetEditorBuildControls(st);
+            setEditorStatus("Build could not start. Try again.", true);
+            toast("Build could not start. Try again.");
+        }
+    }
+
+    private boolean hasPendingClone(String clonePackage) {
+        return getSharedPreferences(InstallStatusReceiver.PREFS, MODE_PRIVATE)
+                .contains(InstallStatusReceiver.pendingKey(clonePackage));
+    }
+
+    private static String pendingCloneMessage(String clonePackage) {
+        return "An earlier install of " + clonePackage + " has not "
+                + "finished yet. Finish or cancel that install in the "
+                + "system installer, then build again. Building the same "
+                + "clone package now would overwrite the earlier "
+                + "install's record.";
+    }
+
+    /**
+     * A pending record for this clone package already exists. A live
+     * install in this process (or a young record whose session may
+     * still resolve) keeps the hard rejection: overwriting it would
+     * corrupt that install's result. An orphaned record — restart or
+     * process death during confirmation, so no result can arrive —
+     * is recovered instead of blocking the package forever: a
+     * provably landed install is registered, and clearing the record
+     * is offered only with explicit user confirmation.
+     */
+    private void handlePendingCloneCollision(
+            final EditorState editorState, EditorState st) {
+        final String clonePackage = st.clonePackage;
+        final JSONObject pending = InstallStatusReceiver.readPendingJson(
+                this, clonePackage);
+        final long pendingSince = pending == null ? 0L
+                : pending.optLong("pendingSince", 0L);
+        final int pendingSessionId = pending == null ? 0
+                : pending.optInt("pendingSessionId", 0);
+        final int sessionState = pendingSessionState(clonePackage,
+                pendingSessionId);
+        int decision = pendingRecoveryDecision(clonePackage, pending,
+                sessionState);
+        if (decision == PendingInstallRecovery.PROMOTE_INSTALLED) {
+            setEditorStatus("This clone is already installed. "
+                    + "Restoring its record…", false);
+            submit(new Runnable() {
+                @Override public void run() {
+                    final boolean restored = promotePendingCloneNow(
+                            clonePackage, pendingSessionId);
+                    runUi(new Runnable() {
+                        @Override public void run() {
+                            if (restored) {
+                                setEditorStatus("Clone record restored. "
+                                        + "Tap Build again only if you "
+                                        + "want to rebuild it.", false);
+                                infoDialog("Clone already installed",
+                                        "The earlier install of "
+                                        + clonePackage + " did complete, "
+                                        + "so its clone record has been "
+                                        + "restored. Tap Build again "
+                                        + "only if you want to rebuild "
+                                        + "the clone.");
+                                loadAppsAsync(true);
+                            } else {
+                                String message = "The earlier install "
+                                        + "of " + clonePackage
+                                        + " completed, but its record "
+                                        + "could not be restored yet. "
+                                        + "Try again in a moment.";
+                                setEditorStatus(message, true);
+                                infoDialog("Install already in progress",
+                                        message);
+                            }
+                        }
+                    });
+                }
+            });
+            return;
+        }
+        if (decision != PendingInstallRecovery.OFFER_CLEAR_ORPHAN) {
+            String message = pendingCloneMessage(clonePackage);
+            if (decision == PendingInstallRecovery.BLOCK_WAIT
+                    && pendingSince > 0) {
+                long remainingMs = PendingInstallRecovery.STALE_MS
+                        - (System.currentTimeMillis() - pendingSince);
+                long minutes = Math.max(1L,
+                        (remainingMs + 59999L) / 60000L);
+                message += " If the system prompt is gone (for example "
+                        + "after a restart), tap Build again in about "
+                        + minutes + (minutes == 1 ? " minute" : " minutes")
+                        + " and CloneForge will offer to clear the "
+                        + "unfinished record.";
+            }
+            setEditorStatus(message, true);
+            infoDialog("Install already in progress", message);
+            return;
+        }
+        String reason;
+        if (sessionState == PendingInstallRecovery.SESSION_GONE) {
+            reason = "Android no longer knows the earlier install "
+                    + "session for " + clonePackage + ", so its result "
+                    + "will never arrive. This usually means the device "
+                    + "restarted or the install was dropped while "
+                    + "confirmation was waiting.";
+        } else if (sessionState
+                == PendingInstallRecovery.SESSION_NOT_COMMITTED) {
+            reason = "The earlier build of " + clonePackage
+                    + " stopped before its install was handed to "
+                    + "Android, so no install result will arrive.";
+        } else if (pendingSince <= 0) {
+            reason = "An unfinished install record for " + clonePackage
+                    + " was left behind and CloneForge cannot tell how "
+                    + "old it is.";
+        } else {
+            reason = "The earlier install of " + clonePackage
+                    + " has been unfinished for over 30 minutes and is "
+                    + "not running in CloneForge now.";
+        }
+        String message = reason + "\n\nOnly clear it if no system "
+                + "install prompt for this clone is waiting. Clearing "
+                + "removes the unfinished record and its staged icon "
+                + "so you can build again; it does not uninstall "
+                + "anything. If that install later completes anyway, "
+                + "build the clone again to register it.";
+        setEditorStatus("Unfinished install record for " + clonePackage
+                + ".", true);
+        dialog("Unfinished install record", message)
+                .setPositiveButton("Clear and build",
+                        new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d, int w) {
+                        clearOrphanPendingAndBuild(editorState,
+                                clonePackage, pendingSince,
+                                pendingSessionId);
+                    }
+                })
+                .setNegativeButton("Keep waiting", null)
+                .show();
+    }
+
+    /**
+     * Clears exactly the orphaned record the user confirmed — never a
+     * record that changed, or became live in this process, while the
+     * confirmation dialog was open — then starts the build again.
+     */
+    private void clearOrphanPendingAndBuild(EditorState editorState,
+                                            String clonePackage,
+                                            long pendingSince,
+                                            int pendingSessionId) {
+      // Identity check and clear are one atomic step against the
+      // receiver and a concurrent build's pending save.
+      synchronized (InstallStatusReceiver.PENDING_LOCK) {
+        if (InstallStatusReceiver.isLivePending(clonePackage)) {
+            toast(pendingCloneMessage(clonePackage));
+            return;
+        }
+        JSONObject current = InstallStatusReceiver.readPendingJson(
+                this, clonePackage);
+        long currentSince = current == null ? 0L
+                : current.optLong("pendingSince", 0L);
+        int currentSessionId = current == null ? 0
+                : current.optInt("pendingSessionId", 0);
+        if (currentSince != pendingSince
+                || currentSessionId != pendingSessionId) {
+            toast("The unfinished install record changed, so it was "
+                    + "not cleared. Tap Build again to review it.");
+            return;
+        }
+        if (pendingSessionId > 0) {
+            // Best effort: stop a stale session from installing later
+            // over the new build. Its abort result, if any arrives,
+            // is session-correlated and cannot delete the new
+            // build's pending record.
+            try {
+                getPackageManager().getPackageInstaller()
+                        .abandonSession(pendingSessionId);
+            } catch (Exception ignored) {
+                // The session may already be gone; clearing proceeds.
+            }
+        }
+        clearPendingClone(clonePackage);
+        startBuild(editorState);
+      }
+    }
+
+    /** Android session evidence for a pending record. */
+    private int pendingSessionState(String clonePackage,
+                                    int pendingSessionId) {
+        if (pendingSessionId < 0) {
+            return PendingInstallRecovery.SESSION_NOT_COMMITTED;
+        }
+        if (pendingSessionId == 0) {
+            return PendingInstallRecovery.SESSION_UNKNOWN;
+        }
+        try {
+            PackageInstaller.SessionInfo info = getPackageManager()
+                    .getPackageInstaller()
+                    .getSessionInfo(pendingSessionId);
+            if (info == null) {
+                return PendingInstallRecovery.SESSION_GONE;
+            }
+            String sessionPackage = info.getAppPackageName();
+            if (sessionPackage != null
+                    && !sessionPackage.equals(clonePackage)) {
+                // The id was reused by an unrelated session; ours is
+                // gone.
+                return PendingInstallRecovery.SESSION_GONE;
+            }
+            return PendingInstallRecovery.SESSION_EXISTS;
+        } catch (Exception e) {
+            // Fail closed: unknown evidence waits or goes stale, it
+            // never proves an orphan.
+            return PendingInstallRecovery.SESSION_UNKNOWN;
+        }
+    }
+
+    /** Recovery decision for one pending record; see the core class. */
+    private int pendingRecoveryDecision(String clonePackage,
+                                        JSONObject pending,
+                                        int sessionState) {
+        boolean installed = false;
+        long installedVersionCode = -1L;
+        long installedLastUpdate = 0L;
+        try {
+            PackageInfo info = getPackageManager()
+                    .getPackageInfo(clonePackage, 0);
+            installed = true;
+            installedVersionCode = Build.VERSION.SDK_INT >= 28
+                    ? info.getLongVersionCode() : info.versionCode;
+            installedLastUpdate = info.lastUpdateTime;
+        } catch (Exception notInstalled) {
+            installed = false;
+        }
+        return PendingInstallRecovery.decide(
+                InstallStatusReceiver.isLivePending(clonePackage),
+                pending == null ? 0L
+                        : pending.optLong("pendingSince", 0L),
+                System.currentTimeMillis(),
+                sessionState,
+                installed,
+                installedVersionCode,
+                pending == null ? -1L
+                        : pending.optLong("versionCode", -1L),
+                installedLastUpdate);
+    }
+
+    /**
+     * Registers a pending clone whose install provably landed but
+     * whose result never arrived. Background thread only (registry
+     * and icon file I/O). Returns true when the pending record is
+     * gone afterwards.
+     */
+    private boolean promotePendingCloneNow(String clonePackage,
+                                           int pendingSessionId) {
+      // Finalize + leftover-icon cleanup atomic against a new
+      // build saving its pending record/icon for the same package.
+      synchronized (InstallStatusReceiver.PENDING_LOCK) {
+        InstallStatusReceiver.finalizePendingClone(this, clonePackage,
+                pendingSessionId > 0 ? pendingSessionId : -1);
+        boolean gone = InstallStatusReceiver.readPendingJson(
+                this, clonePackage) == null
+                && !hasPendingClone(clonePackage);
+        if (gone) {
+            // A promoted clone's staged icon was already applied; this
+            // only removes a leftover from a definitively unusable
+            // record that finalize dropped.
+            deletePendingCloneIcon(clonePackage);
+            InstallStatusReceiver.clearLivePending(clonePackage);
+            registry.load();
+        }
+        return gone;
+      }
+    }
+
+    /**
+     * Startup reconciliation: a pending install that provably landed
+     * while CloneForge was away (restart during confirmation) is
+     * registered without waiting for a build attempt. Orphaned
+     * records are never cleared silently here; clearing is offered,
+     * with user confirmation, when the user next builds that clone.
+     */
+    private void reconcilePendingInstallsAsync() {
+        submit(new Runnable() {
+            @Override public void run() {
+                for (String clonePackage : InstallStatusReceiver
+                        .pendingPackages(MainActivity.this)) {
+                    if (destroyed) return;
+                    if (InstallStatusReceiver
+                            .isLivePending(clonePackage)) {
+                        continue;
+                    }
+                    JSONObject pending = InstallStatusReceiver
+                            .readPendingJson(MainActivity.this,
+                                    clonePackage);
+                    if (pending == null) continue;
+                    int sessionState = pendingSessionState(clonePackage,
+                            pending.optInt("pendingSessionId", 0));
+                    int decision = pendingRecoveryDecision(clonePackage,
+                            pending, sessionState);
+                    if (decision != PendingInstallRecovery
+                            .PROMOTE_INSTALLED) {
+                        continue;
+                    }
+                    if (promotePendingCloneNow(clonePackage,
+                            pending.optInt("pendingSessionId", 0))) {
+                        final String restored = clonePackage;
+                        runUi(new Runnable() {
+                            @Override public void run() {
+                                toast("Recovered the installed clone "
+                                        + "record for " + restored + ".");
+                                if ("Clones".equals(section)
+                                        && !editorOpen && !detailOpen) {
+                                    showSection("Clones");
+                                }
+                                loadAppsAsync(true);
+                            }
+                        });
+                    }
                 }
             }
         });
     }
 
-    private void savePendingClone(EditorState st) throws Exception {
+    /**
+     * Records which PackageInstaller session owns the pending record,
+     * before that session commits. Best effort: if this fails the
+     * record keeps the not-committed sentinel and recovery falls back
+     * to the stale/user-confirmed path, so the install itself must
+     * not fail over bookkeeping.
+     */
+    private void recordPendingSession(String clonePackage, int sessionId) {
+      synchronized (InstallStatusReceiver.PENDING_LOCK) {
+        try {
+            JSONObject pending = InstallStatusReceiver.readPendingJson(
+                    this, clonePackage);
+            if (pending == null) return;
+            pending.put("pendingSessionId", sessionId);
+            getSharedPreferences(InstallStatusReceiver.PREFS, MODE_PRIVATE)
+                    .edit()
+                    .putString(InstallStatusReceiver
+                            .pendingKey(clonePackage), pending.toString())
+                    .commit();
+        } catch (Exception ignored) {
+            // See above: never fail the install over bookkeeping.
+        }
+      }
+    }
+
+    /** Clears a pending record/icon this build itself wrote and never
+     *  committed, or an orphaned record the user explicitly confirmed
+     *  clearing. Must never be used for another session's record. */
+    private void clearPendingClone(String clonePackage) {
+      synchronized (InstallStatusReceiver.PENDING_LOCK) {
+        InstallStatusReceiver.clearLivePending(clonePackage);
+        try {
+            getSharedPreferences(InstallStatusReceiver.PREFS, MODE_PRIVATE)
+                    .edit()
+                    .remove(InstallStatusReceiver.pendingKey(clonePackage))
+                    .commit();
+        } catch (Exception ignored) {
+            // Best effort; the staged icon is still removed below.
+        }
+        deletePendingCloneIcon(clonePackage);
+      }
+    }
+
+    private void savePendingClone(EditorState st,
+                                  AtomicBoolean pendingOwned) throws Exception {
+      // Check + staged icon + record commit are atomic against the
+      // install receiver: a stale result landing in between could
+      // delete the staged icon and clear this build's live mark.
+      synchronized (InstallStatusReceiver.PENDING_LOCK) {
+        // Re-check at the overwrite point, not only in startBuild: the
+        // staged icon and pending record below are keyed by clone
+        // package, so writing them over an unresolved earlier install
+        // of the same package would corrupt that session's result.
+        if (hasPendingClone(st.clonePackage)) {
+            throw new IOException(pendingCloneMessage(st.clonePackage));
+        }
+        pendingOwned.set(true);
+        // Live in this process from here until its install result (or
+        // a pre-commit failure cleanup) resolves it: orphan recovery
+        // must never offer to clear this record.
+        InstallStatusReceiver.markLivePending(st.clonePackage);
         JSONObject o = new JSONObject();
         o.put("originalPackage", st.info.packageName);
         o.put("clonePackage", st.clonePackage);
@@ -3296,24 +4294,42 @@ public class MainActivity extends Activity {
         for (String p : st.removed) removed.put(p);
         o.put("removedPermissions", removed);
         o.put("harden", st.harden);
+        // Orphan-recovery bookkeeping: when this record was written,
+        // and which install session owns it. The session id starts as
+        // the not-committed sentinel and is replaced with the real id
+        // before commit (see recordPendingSession), so a record left
+        // by a restart can be told apart from a live install and a
+        // stale result can be told apart from this build's result.
+        o.put("pendingSince", System.currentTimeMillis());
+        o.put("pendingSessionId", -1);
         o.put("customIcon", st.customIconPng != null);
-        // Private image storage: written before the pending record so a
-        // rebuild after install can reuse the same icon. Resetting to
-        // the original icon removes the stored image.
+        // Private image storage, staged as pending: the stored icon is
+        // only replaced (or removed, on reset) by the install receiver
+        // after the install actually succeeds. Writing/deleting it here
+        // meant a cancelled/failed install silently changed or lost the
+        // existing clone's icon while its registry flag stayed set.
         if (st.customIconPng != null) {
-            writeStoredCloneIcon(st.clonePackage, st.customIconPng);
+            writePendingCloneIcon(st.clonePackage, st.customIconPng);
         } else {
-            deleteStoredCloneIcon(st.clonePackage);
+            deletePendingCloneIcon(st.clonePackage);
         }
         // The registry records only "installed" or "file"; a picked
         // .apks bundle came from a file, so record it as one.
         o.put("source", "bundle".equals(st.sourceKind) ? "file" : st.sourceKind);
         // commit(): the pending record must be durable before the install
         // session commits, even if the process is killed during install.
+        // Per-clone-package pending record: a single shared slot was
+        // overwritten when a second build started while the first
+        // install confirmation was still unresolved, losing/mismatching
+        // the first clone's registry record.
         boolean saved = getSharedPreferences(InstallStatusReceiver.PREFS, MODE_PRIVATE)
-                .edit().putString(InstallStatusReceiver.KEY_PENDING, o.toString())
+                .edit()
+                .putString(InstallStatusReceiver.pendingKey(st.clonePackage),
+                        o.toString())
+                .remove(InstallStatusReceiver.KEY_PENDING)
                 .commit();
         if (!saved) throw new IOException("Could not save the pending clone record.");
+      }
     }
 
     /**
@@ -3322,7 +4338,10 @@ public class MainActivity extends Activity {
      * set to arrive in one session, signed by the same key; committing
      * parts separately would fail or install an incomplete app.
      */
-    private void installApks(List<File> apks, String clonePackage, String label)
+    private void installApks(List<File> apks, String clonePackage, String label,
+                             final AtomicBoolean jobCancel,
+                             final EditorState buildEditor,
+                             final AtomicBoolean installCommitted)
             throws IOException {
         if (apks == null || apks.isEmpty()) {
             throw new IOException("There is no APK to install.");
@@ -3356,7 +4375,7 @@ public class MainActivity extends Activity {
                         byte[] buf = new byte[64 * 1024];
                         int n;
                         while ((n = in.read(buf)) != -1) {
-                            if (buildCancel.get()) {
+                            if (jobCancel.get()) {
                                 throw new IOException("Cancelled by user.");
                             }
                             out.write(buf, 0, n);
@@ -3365,7 +4384,8 @@ public class MainActivity extends Activity {
                                     : (int) (writtenTotal * 100L / totalBytes);
                             runUi(new Runnable() {
                                 @Override public void run() {
-                                    if (editorProgress != null) {
+                                    if (editor == buildEditor && editorOpen
+                                            && editorProgress != null) {
                                         editorProgress.setProgress(95 + pct * 5 / 100);
                                     }
                                 }
@@ -3380,13 +4400,26 @@ public class MainActivity extends Activity {
                     out.close();
                 }
             }
-            if (buildCancel.get()) throw new IOException("Cancelled by user.");
+            if (jobCancel.get()) throw new IOException("Cancelled by user.");
             Intent statusIntent = new Intent(this, InstallStatusReceiver.class);
             statusIntent.setAction(InstallStatusReceiver.ACTION_SESSION);
             android.app.PendingIntent pending = android.app.PendingIntent.getBroadcast(
                     this, sessionId, statusIntent,
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT
                             | android.app.PendingIntent.FLAG_MUTABLE);
+            // Record the owning session in the pending record before
+            // commit: after a restart this is how recovery knows
+            // whether Android still knows the session, and how the
+            // receiver tells this session's result from a stale one.
+            recordPendingSession(clonePackage, sessionId);
+            if (awaitingInstallEditor == buildEditor
+                    && clonePackage.equals(awaitingInstallPackage)) {
+                awaitingInstallSessionId = sessionId;
+            }
+            // Mark committed before commit(): if commit itself throws,
+            // the session may still resolve through the receiver, which
+            // then owns clearing the pending record.
+            installCommitted.set(true);
             session.commit(pending.getIntentSender());
         } catch (IOException e) {
             try { installer.abandonSession(sessionId); } catch (Exception ignored) { }
@@ -3470,7 +4503,7 @@ public class MainActivity extends Activity {
         });
         actions.addView(importBtn);
         actions.addView(Ui.body(this,
-                "Imports are size-capped at 1 MB, strictly validated, and merged by clone "
+                "Imports are size-capped at 20 MB, strictly validated, and merged by clone "
                         + "package name. Key material is rejected if present."));
         contentRoot.addView(actions);
 
@@ -3603,12 +4636,66 @@ public class MainActivity extends Activity {
                                 submit(new Runnable() {
                                     @Override public void run() {
                                         try {
-                                            registry.remove(e.clonePackage);
-                                            keyManager.delete(e.clonePackage);
+                                            // Never delete the key/icon
+                                            // under a build or install
+                                            // of this same clone: its
+                                            // success would re-register
+                                            // the record with the key
+                                            // and staged icon gone.
+                                            // Checked under the pending
+                                            // lock so a build saving
+                                            // its pending record cannot
+                                            // slip between check and
+                                            // delete.
+                                            final String outcome;
+                                            synchronized (InstallStatusReceiver
+                                                    .PENDING_LOCK) {
+                                            if (hasPendingClone(e.clonePackage)
+                                                    || InstallStatusReceiver
+                                                            .isLivePending(
+                                                                    e.clonePackage)
+                                                    || e.clonePackage.equals(
+                                                            awaitingInstallPackage)
+                                                    || (buildRunning
+                                                            && buildingEditor
+                                                                    != null
+                                                            && e.clonePackage
+                                                                    .equals(
+                                                                    buildingEditor
+                                                                    .clonePackage))) {
+                                                runUi(new Runnable() {
+                                                    @Override public void run() {
+                                                        toast("Wait for the "
+                                                                + "current build/"
+                                                                + "install of "
+                                                                + "this clone to "
+                                                                + "finish before "
+                                                                + "removing its "
+                                                                + "record.");
+                                                    }
+                                                });
+                                                return;
+                                            }
+                                            boolean removedRecord =
+                                                    registry.remove(e.clonePackage);
+                                            boolean keyDeleted =
+                                                    keyManager.delete(e.clonePackage);
                                             deleteStoredCloneIcon(e.clonePackage);
+                                            outcome = !removedRecord
+                                                    ? "Record was already gone; "
+                                                            + "key cleanup "
+                                                            + (keyDeleted
+                                                                    ? "done."
+                                                                    : "failed.")
+                                                    : keyDeleted
+                                                            ? "Record removed."
+                                                            : "Record removed, but its "
+                                                                    + "signing key could "
+                                                                    + "not be deleted.";
+                                            }
                                             runUi(new Runnable() {
                                                 @Override public void run() {
-                                                    toast("Record removed.");
+                                                    toast(outcome);
                                                     showSection("Clones");
                                                 }
                                             });
@@ -3647,9 +4734,13 @@ public class MainActivity extends Activity {
         submit(new Runnable() {
             @Override public void run() {
                 try {
+                    // Serialize before opening: "wt" truncates the picked
+                    // file immediately, so a serialization failure must
+                    // not destroy/delete the user's existing file.
+                    String json = registry.toJson();
                     OutputStream out = getContentResolver().openOutputStream(uri, "wt");
                     if (out == null) throw new IOException("Could not open the destination file.");
-                    Registry.writeAll(out, registry.toJson());
+                    Registry.writeAll(out, json);
                     runUi(new Runnable() {
                         @Override public void run() { toast("Registry exported."); }
                     });
@@ -3681,7 +4772,11 @@ public class MainActivity extends Activity {
                     final int accepted = registry.importJson(text);
                     runUi(new Runnable() {
                         @Override public void run() {
-                            toast("Imported " + accepted + " clone record(s).");
+                            toast(accepted == 0
+                                    ? "No records imported (registry full "
+                                            + "or file had none)."
+                                    : "Imported " + accepted
+                                            + " clone record(s).");
                             showSection("Clones");
                         }
                     });
@@ -3744,10 +4839,28 @@ public class MainActivity extends Activity {
     }
 
     private void startExtract(AppItem item) {
+        // Refuse up front what CloneForge itself could not re-import:
+        // exporting it would either fail mid-write (single APK cap in
+        // copyStream) or produce a .apks bundle the importer rejects.
+        if (item.sizeBytes > MAX_APK_BYTES) {
+            infoDialog("Export too large",
+                    "This app's APK set is larger than the 1.5 GB safety "
+                            + "limit, so CloneForge will not export it.");
+            return;
+        }
+        if (item.splitDirs != null && item.splitDirs.length > 64) {
+            infoDialog("Export too large",
+                    "This app has more than 64 split APKs, beyond the "
+                            + "bundle limit CloneForge can re-import.");
+            return;
+        }
         pendingExtract = item;
         boolean splits = item.splitDirs != null && item.splitDirs.length > 0;
-        String safeName = item.packageName + "-"
-                + (item.versionName.length() == 0 ? "1" : item.versionName)
+        // versionName is app-controlled and may contain '/' etc.;
+        // never let it shape the suggested file name/path.
+        String safeVersion = item.versionName.length() == 0 ? "1"
+                : item.versionName.replaceAll("[^A-Za-z0-9._-]", "_");
+        String safeName = item.packageName + "-" + safeVersion
                 + (splits ? ".apks" : ".apk");
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -3766,12 +4879,25 @@ public class MainActivity extends Activity {
         final AppItem item = pendingExtract;
         pendingExtract = null;
         if (item == null) return;
-        extractCancel.set(false);
+        // The export stages in the cache: register before touching it
+        // so a queued cache clear cannot delete the staging file
+        // mid-export (F3). Released in the job's finally.
+        if (!beginCacheUse()) {
+            toast("Wait for the cache to finish clearing, then export "
+                    + "again.");
+            return;
+        }
+        final int seq = extractSeq.incrementAndGet();
+        final AtomicBoolean jobCancel = new AtomicBoolean(false);
+        extractCancel = jobCancel;
+        extractRunning = true;
         final boolean splits = item.splitDirs != null && item.splitDirs.length > 0;
-        showProgressDialog(splits ? "Exporting .apks bundle" : "Exporting APK", extractCancel);
-        submit(new Runnable() {
+        final int dialogGen = showProgressDialog(
+                splits ? "Exporting .apks bundle" : "Exporting APK", jobCancel);
+        boolean submitted = submit(new Runnable() {
             @Override public void run() {
-                File staging = new File(getCacheDir(), "extract-staging.tmp");
+                File staging = new File(getCacheDir(),
+                        "extract-staging-" + System.nanoTime() + ".tmp");
                 boolean destinationOpened = false;
                 try {
                     // Stage the export in the cache first when there is
@@ -3784,14 +4910,17 @@ public class MainActivity extends Activity {
                     boolean canStage = getCacheDir().getUsableSpace()
                             > item.sizeBytes + 16L * 1024L * 1024L;
                     if (canStage) {
-                        writeExtract(item, splits, new FileOutputStream(staging));
-                        if (extractCancel.get()) throw new IOException("Cancelled.");
-                        updateProgressDialog(100, "Saving " + item.label + "…");
+                        writeExtract(item, splits, new FileOutputStream(staging),
+                                jobCancel, dialogGen);
+                        if (jobCancel.get() || seq != extractSeq.get()) {
+                            throw new IOException("Cancelled.");
+                        }
+                        updateProgressDialog(dialogGen, 100, "Saving " + item.label + "…");
                         OutputStream raw = getContentResolver().openOutputStream(uri, "wt");
                         if (raw == null) throw new IOException("Could not open the destination file.");
                         destinationOpened = true;
                         copyStream(new FileInputStream(staging), raw, staging.length(),
-                                extractCancel, null);
+                                jobCancel, null);
                     } else {
                         // Not enough cache space to stage a large export:
                         // write directly, but still remove the partial
@@ -3799,10 +4928,12 @@ public class MainActivity extends Activity {
                         OutputStream raw = getContentResolver().openOutputStream(uri, "wt");
                         if (raw == null) throw new IOException("Could not open the destination file.");
                         destinationOpened = true;
-                        writeExtract(item, splits, raw);
+                        writeExtract(item, splits, raw, jobCancel, dialogGen);
                     }
-                    if (extractCancel.get()) throw new IOException("Cancelled.");
-                    dismissProgressDialog();
+                    if (jobCancel.get() || seq != extractSeq.get()) {
+                        throw new IOException("Cancelled.");
+                    }
+                    dismissProgressDialog(dialogGen);
                     runUi(new Runnable() {
                         @Override public void run() {
                             toast("Exported " + item.label + ".");
@@ -3813,10 +4944,10 @@ public class MainActivity extends Activity {
                     // truncated) needs partial-file cleanup.
                     final boolean removed = destinationOpened
                             && deleteDestinationQuietly(uri);
-                    dismissProgressDialog();
+                    dismissProgressDialog(dialogGen);
                     runUi(new Runnable() {
                         @Override public void run() {
-                            if (!extractCancel.get()) {
+                            if (!jobCancel.get() && seq == extractSeq.get()) {
                                 infoDialog("Export failed", safeMessage(e)
                                         + (removed
                                                 ? "\n\nThe partial file was removed."
@@ -3830,28 +4961,40 @@ public class MainActivity extends Activity {
                     });
                 } finally {
                     staging.delete();
+                    if (seq == extractSeq.get()) extractRunning = false;
+                    endCacheUse();
                 }
             }
         });
+        if (!submitted) {
+            extractRunning = false;
+            endCacheUse();
+            dismissProgressDialog(dialogGen);
+            toast("Export could not start. Try again.");
+        }
     }
 
-    private void writeExtract(AppItem item, boolean splits, OutputStream raw)
+    private void writeExtract(AppItem item, boolean splits, OutputStream raw,
+                              final AtomicBoolean jobCancel,
+                              final int dialogGen)
             throws Exception {
         if (!splits) {
             File base = new File(item.sourceDir);
-            copyStream(new FileInputStream(base), raw, base.length(), extractCancel,
+            copyStream(new FileInputStream(base), raw, base.length(), jobCancel,
                     new ProgressListener() {
                         @Override public void onProgress(int percent, String m) {
-                            updateProgressDialog(percent,
+                            updateProgressDialog(dialogGen, percent,
                                     "Exporting " + item.label + "… " + percent + "%");
                         }
                     });
         } else {
-            writeApksBundle(item, raw);
+            writeApksBundle(item, raw, jobCancel, dialogGen);
         }
     }
 
-    private void writeApksBundle(AppItem item, OutputStream raw) throws Exception {
+    private void writeApksBundle(AppItem item, OutputStream raw,
+                                 AtomicBoolean jobCancel,
+                                 int dialogGen) throws Exception {
         ZipOutputStream zip = new ZipOutputStream(new BufferedOutputStream(raw));
         // APKs are already compressed; deflating them again (M10) only
         // burns CPU and can grow the bundle. Store-level zip entries.
@@ -3860,11 +5003,13 @@ public class MainActivity extends Activity {
         try {
             long total = Math.max(1L, item.sizeBytes);
             long done = 0;
-            done += addToZip(zip, new File(item.sourceDir), "base.apk", done, total, item);
+            done += addToZip(zip, new File(item.sourceDir), "base.apk", done, total,
+                    item, jobCancel, dialogGen);
             if (item.splitDirs != null) {
                 for (String split : item.splitDirs) {
                     File f = new File(split);
-                    done += addToZip(zip, f, f.getName(), done, total, item);
+                    done += addToZip(zip, f, f.getName(), done, total, item,
+                            jobCancel, dialogGen);
                 }
             }
             JSONObject meta = new JSONObject();
@@ -3897,7 +5042,8 @@ public class MainActivity extends Activity {
     }
 
     private long addToZip(ZipOutputStream zip, File file, String entryName,
-                          long doneBefore, final long total, final AppItem item)
+                          long doneBefore, final long total, final AppItem item,
+                          AtomicBoolean jobCancel, final int dialogGen)
             throws IOException {
         if (!file.isFile()) throw new IOException("Missing APK file: " + file.getName());
         zip.putNextEntry(new ZipEntry(entryName));
@@ -3908,13 +5054,20 @@ public class MainActivity extends Activity {
             int n;
             int lastPercent = -1;
             while ((n = in.read(buf)) != -1) {
-                if (extractCancel.get()) throw new IOException("Cancelled.");
-                zip.write(buf, 0, n);
+                if (jobCancel.get()) throw new IOException("Cancelled.");
                 copied += n;
+                if (doneBefore + copied > MAX_APK_BYTES) {
+                    // sizeBytes is a cached stat; enforce the re-import
+                    // cap on bytes actually written, as copyStream does
+                    // for a single APK.
+                    throw new IOException("This app is larger than the "
+                            + "1.5 GB safety limit.");
+                }
+                zip.write(buf, 0, n);
                 int percent = (int) Math.min(100L, (doneBefore + copied) * 100L / total);
                 if (percent != lastPercent) {
                     lastPercent = percent;
-                    updateProgressDialog(percent,
+                    updateProgressDialog(dialogGen, percent,
                             "Exporting " + item.label + "… " + percent + "%");
                 }
             }
@@ -4567,37 +5720,51 @@ public class MainActivity extends Activity {
         card.addView(suspend);
 
         Button clearData = Ui.button(this, "Reset app data…", false);
-        clearData.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                confirm("Reset data for " + item.label + "?",
-                        "All data of this app inside the sandbox will be deleted, as if it "
-                                + "had just been installed. The personal-profile copy is "
-                                + "not affected.",
-                        "Reset data", new Runnable() {
-                            @Override public void run() {
-                                try {
-                                    dpm.clearApplicationUserData(admin, item.packageName,
-                                            executor,
-                                            new DevicePolicyManager.OnClearApplicationUserDataListener() {
-                                                @Override public void onApplicationUserDataCleared(
-                                                        String packageName, final boolean ok) {
-                                                    runUi(new Runnable() {
-                                                        @Override public void run() {
-                                                            toast(ok
-                                                                    ? "App data reset."
-                                                                    : "Android could not reset this app's data.");
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                } catch (Exception e) {
-                                    infoDialog("Reset failed", safeMessage(e));
+        if (Build.VERSION.SDK_INT < 28) {
+            // clearApplicationUserData and its listener are API 28 and
+            // minSdk is 26: referencing them on Android 8.0/8.1 throws
+            // NoSuchMethodError/NoClassDefFoundError, which are Errors
+            // catch (Exception) cannot catch. Disable with an
+            // explanation, the same guard installExistingInSandbox
+            // uses for its API 28 call.
+            clearData.setEnabled(false);
+            clearData.setAlpha(0.55f);
+            card.addView(clearData);
+            card.addView(Ui.body(this,
+                    "Resetting sandbox app data requires Android 9 or newer."));
+        } else {
+            clearData.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    confirm("Reset data for " + item.label + "?",
+                            "All data of this app inside the sandbox will be deleted, as if it "
+                                    + "had just been installed. The personal-profile copy is "
+                                    + "not affected.",
+                            "Reset data", new Runnable() {
+                                @Override public void run() {
+                                    try {
+                                        dpm.clearApplicationUserData(admin, item.packageName,
+                                                executor,
+                                                new DevicePolicyManager.OnClearApplicationUserDataListener() {
+                                                    @Override public void onApplicationUserDataCleared(
+                                                            String packageName, final boolean ok) {
+                                                        runUi(new Runnable() {
+                                                            @Override public void run() {
+                                                                toast(ok
+                                                                        ? "App data reset."
+                                                                        : "Android could not reset this app's data.");
+                                                            }
+                                                        });
+                                                    }
+                                                });
+                                    } catch (Exception e) {
+                                        infoDialog("Reset failed", safeMessage(e));
+                                    }
                                 }
-                            }
-                        });
-            }
-        });
-        card.addView(clearData);
+                            });
+                }
+            });
+            card.addView(clearData);
+        }
 
         Button launch = Ui.button(this, "Launch in sandbox", false);
         launch.setOnClickListener(new View.OnClickListener() {
@@ -4717,7 +5884,9 @@ public class MainActivity extends Activity {
                         + "no network permission, and no tracking."));
 
         guideSection("Setup",
-                "No setup is needed for cloning and extraction. Android may ask you to allow "
+                "CloneForge needs Android 8.0 (API 26) or newer and roughly twice the "
+                        + "original app's size in free storage while a clone is prepared. "
+                        + "No setup is needed for cloning and extraction. Android may ask you to allow "
                         + "CloneForge to install apps the first time you build a clone; that "
                         + "permission is used only for clones you explicitly build. The sandbox "
                         + "is optional and is set up from the Sandbox section — Android guides "
@@ -4738,8 +5907,8 @@ public class MainActivity extends Activity {
                         + "vector-only cannot have it replaced safely, and the build stops "
                         + "with an explanation instead of producing a broken clone; keep "
                         + "the original icon for those. Generated package names keep the "
-                        + "same length as the original. "
-                        + "original; you can regenerate or type your own, and CloneForge validates "
+                        + "same length as the original; "
+                        + "you can regenerate or type your own, and CloneForge validates "
                         + "it live. Then pick any permissions to strip, decide on hardening, and "
                         + "tap “Build and install clone”. The clone is rebuilt and signed locally "
                         + "with its own key, and Android asks you to confirm installation.\n\n"
@@ -4775,19 +5944,48 @@ public class MainActivity extends Activity {
                 "CloneForge requests only what it needs: seeing installed packages (to list "
                         + "apps), installing packages (your clones, with Android's confirmation), "
                         + "and requesting uninstalls (always confirmed by Android). It declares no "
-                        + "network permission at all.\n\n"
+                        + "network permission at all, and does not request contacts, messages, "
+                        + "location, camera, microphone, or accessibility control. Files are "
+                        + "accessed only through Android's document picker, only for files you "
+                        + "choose; CloneForge declares no broad storage permission. Its own "
+                        + "signature-level permission guards the internal install-result "
+                        + "broadcast so other apps cannot spoof a successful install, and the "
+                        + "work-profile (device-admin) role exists only inside the sandbox "
+                        + "profile you create. Runtime permissions must be granted to a clone "
+                        + "separately; the original's grants do not carry over.\n\n"
                         + "In the clone editor you can strip permissions from a clone. Dangerous "
                         + "permissions are highlighted. Removing a permission an app truly needs "
-                        + "can break features or cause crashes, so test the clone after building.");
+                        + "can break features or cause crashes, so test the clone after building. "
+                        + "Hardening also removes Internet, package-query and package "
+                        + "install/delete permissions, disables backup, and blocks "
+                        + "cleartext traffic in the clone.");
 
         guideSection("Data safety",
                 "Clone signing keys are generated per clone, encrypted with AES-GCM, and the "
                         + "wrapping key lives in AndroidKeyStore. Keys are never exported, logged, "
                         + "or included in registry exports. The registry stores metadata only "
                         + "(names, packages, versions, options) and exports as JSON you control. "
-                        + "Backups of CloneForge's own data are disabled. If you delete a clone's "
+                        + "Backups of CloneForge's own data are disabled. If you remove a clone's "
                         + "record, its key is deleted too, and a later rebuild will have a new key "
-                        + "that Android will not accept as an update of the old clone.");
+                        + "that Android will not accept as an update of the old clone. Clearing "
+                        + "the whole registry in Settings is different: records are deleted but "
+                        + "keys are kept, so rebuilding the same clone package can still update "
+                        + "it. If you uninstall CloneForge or clear its data, the keys are gone "
+                        + "for good; CloneForge never silently replaces an unreadable key.");
+
+        guideSection("Managing clones",
+                "The Clones section lists every registered clone with its installed and "
+                        + "update status. Rebuild reuses the same name, package, key and "
+                        + "custom icon, so Android installs it as an update and keeps the "
+                        + "clone's data; update the original app first. Export registry "
+                        + "writes the records (never signing keys or icon images) to a JSON "
+                        + "file you choose. Import merges records by clone package name; it "
+                        + "does not restore signing keys, custom icon images, or clone data, "
+                        + "so after importing on another device you may need to pick a custom "
+                        + "icon again and rebuilds cannot update clones made elsewhere. "
+                        + "Remove record deletes that clone's record and its signing key; "
+                        + "uninstalling the clone itself is done from the launcher or "
+                        + "Android Settings and does not affect the original app.");
 
         guideSection("Navigation and Back",
                 "Use the menu button to open every section. Back moves one step "
@@ -4812,9 +6010,39 @@ public class MainActivity extends Activity {
                         + "Reinstall the app, or use the sandbox.\n"
                         + "• Sandbox setup unavailable: another work profile may already exist, or "
                         + "the device is fully managed by an organization.\n"
+                        + "• Building says an earlier install has not finished, or offers to "
+                        + "clear an unfinished install record: if the device restarted, or "
+                        + "CloneForge was closed by Android, while the system install "
+                        + "confirmation was waiting, the install result may never arrive. "
+                        + "CloneForge checks on startup and when you tap “Build and install "
+                        + "clone” again: if the clone did install, its record is restored "
+                        + "automatically. If the earlier install session is gone, was never "
+                        + "handed to Android, or has been unfinished for over 30 minutes, "
+                        + "CloneForge offers “Clear and build” — only confirm when no system "
+                        + "install prompt for that clone is waiting. Clearing removes the "
+                        + "unfinished record and its staged icon; it does not uninstall "
+                        + "anything. An install that is still running is never cleared this "
+                        + "way: finish or cancel it in the system installer first.\n"
                         + "• Sign-in fails inside a clone: some services bind accounts to the "
                         + "original signature. The sandbox keeps the original signature and "
-                        + "usually works better for those apps.");
+                        + "usually works better for those apps.\n"
+                        + "• Android blocks the install: allow “install unknown apps” for "
+                        + "CloneForge, then retry. A signature conflict means a copy with "
+                        + "the same package identity but a different key already exists.\n"
+                        + "• The clone shows no data from the original: that is expected; "
+                        + "clones start empty. Sign in again inside the clone.\n"
+                        + "• Links open the wrong copy, or notifications arrive twice or "
+                        + "not at all: each copy registers its own links and notification "
+                        + "channels. Clear the remembered default in Android Settings "
+                        + "under “Open by default”, and check the clone's notification "
+                        + "permission and battery settings.\n"
+                        + "• CloneForge cannot see an app: work-profile and secondary-user "
+                        + "apps are listed only in their own profile; open CloneForge "
+                        + "there. Some system apps are hidden because they cannot be "
+                        + "cloned safely.\n"
+                        + "• Preparation seems stuck: large apps take time. Keep "
+                        + "CloneForge in the foreground; if it truly stops, cancel and "
+                        + "retry with more free storage.");
 
         guideSection("Limits, honestly",
                 "Cloning rebuilds and re-signs an app, so anything bound to the original "
@@ -4826,7 +6054,19 @@ public class MainActivity extends Activity {
                         + "total) are rejected for safety. CloneForge cannot copy another app's "
                         + "private data into a clone or into the sandbox; each copy starts fresh, "
                         + "by Android's design. The sandbox remains the alternative that keeps "
-                        + "the original signature.");
+                        + "the original signature.\n\n"
+                        + "A content:// URI hardcoded in an app's code still names the "
+                        + "original app's provider authority and is not rewritten, even "
+                        + "though the provider authorities declared in the manifest are. "
+                        + "Such a clone may read or write the original app's provider "
+                        + "data, be denied access, or fail where it uses that URI, so "
+                        + "the copies are not fully separate; prefer the sandbox for "
+                        + "those apps. Widgets, deep links, notification channels and "
+                        + "accounts also belong to a package identity, so links may open "
+                        + "either copy. Some services limit sessions or devices per "
+                        + "account, and a clone counts as another installation. Many "
+                        + "system apps depend on privileged permissions and cannot be "
+                        + "cloned usefully; CloneForge marks these instead.");
 
         guideSection("Contributor credit policy",
                 "CloneForge is created and owned by A.R.J. If you report a bug that is "
@@ -4872,7 +6112,7 @@ public class MainActivity extends Activity {
         contentRoot.addView(Ui.sectionTitle(this, "Project"));
         LinearLayout project = Ui.card(this);
         project.addView(Ui.kv(this, "Repository", "github.com/ARJ-CODEX/cloneforge"));
-        project.addView(Ui.kv(this, "Version", "1.0.0"));
+        project.addView(Ui.kv(this, "Version", "1.0.1"));
         project.addView(Ui.kv(this, "Created by", "A.R.J"));
         Button copy = Ui.button(this, "Copy repository address", false);
         copy.setOnClickListener(new View.OnClickListener() {
@@ -4933,11 +6173,28 @@ public class MainActivity extends Activity {
         Button clearCache = Ui.button(this, "Clear cache", false);
         clearCache.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                submit(new Runnable() {
+                // Atomic exclusive registration (F3): checking
+                // buildRunning/extractRunning here was a race — this
+                // clear runs later on the executor, and a build,
+                // import or export started in between (import was not
+                // checked at all) lost its cache files to the clear.
+                // Jobs now register as cache users before touching the
+                // cache and are rejected while a clear is registered.
+                if (!beginCacheClear()) {
+                    toast("Wait for the current build, import or export "
+                            + "to finish before clearing the cache.");
+                    return;
+                }
+                boolean submitted = submit(new Runnable() {
                     @Override public void run() {
-                        // Contents only, preserving the cache directory
-                        // itself and any APK the open editor is using.
-                        clearCacheContents();
+                        try {
+                            // Contents only, preserving the cache
+                            // directory itself and any APK the open
+                            // editor is using.
+                            clearCacheContents();
+                        } finally {
+                            endCacheClear();
+                        }
                         runUi(new Runnable() {
                             @Override public void run() {
                                 toast("Cache cleared.");
@@ -4946,6 +6203,10 @@ public class MainActivity extends Activity {
                         });
                     }
                 });
+                if (!submitted) {
+                    endCacheClear();
+                    toast("Cache could not be cleared. Try again.");
+                }
             }
         });
         data.addView(clearCache);

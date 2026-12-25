@@ -10,7 +10,7 @@ data anywhere.
 
 - **Platform:** Android only (Android 8.0 / API 26 or newer)
 - **Package:** `com.arj.cloneforge`
-- **Version:** 1.0.0
+- **Version:** 1.0.1
 - **Source repository:** https://github.com/ARJ-CODEX/cloneforge
 - **License:** proprietary A.R.J license — see [LICENSE](LICENSE)
 
@@ -71,7 +71,7 @@ manage, and respect each app publisher's terms.
 
 ## Install
 
-Download `CloneForge-1.0.0-android.apk` from the GitHub release, verify it
+Download `CloneForge-1.0.1-android.apk` from the GitHub release, verify it
 against `SHA256SUMS` as described in
 [release/RELEASE_NOTES.md](release/RELEASE_NOTES.md), and install it. Android
 will ask you to allow installs from your browser or file manager once; the
@@ -89,7 +89,8 @@ fingerprint:
 
 - [GUIDE.md](GUIDE.md) — complete user guide: setup, cloning, sandbox and
   work profile, extraction, permissions, compatibility limits, data safety,
-  and troubleshooting. The same guide is bundled inside the app.
+  and troubleshooting. `GUIDE.md` is bundled in the APK, and the in-app
+  Guide section covers the same topics in condensed form.
 - [CHANGELOG.md](CHANGELOG.md) — version history.
 - [docs/LESSONS.md](docs/LESSONS.md) — engineering lessons recorded while
   building CloneForge.
@@ -117,7 +118,7 @@ against the Android 35 bootclasspath, dexes **all** class files (including
 inner and anonymous `$` classes) with `d8`, asserts dex completeness,
 zipaligns, signs with the stable A.R.J release key, and verifies the
 certificate digest, package badging, asset whitelist, and SHA-256 checksums
-before writing `release/CloneForge-1.0.0-android.apk`. Signing material is
+before writing `release/CloneForge-1.0.1-android.apk`. Signing material is
 read only through the apksigner password file; it is never printed or
 committed.
 
@@ -139,7 +140,7 @@ evidence and its limits.
 
 CloneForge is free to use. The in-app Support section explains that a Pro
 tier and sponsor options are planned, but checkout is not enabled in
-1.0.0: there is no payment flow, wallet address, or purchase button in
+1.0.1: there is no payment flow, wallet address, or purchase button in
 this build. Payment details will only appear once A.R.J publishes them —
 CloneForge never shows a placeholder checkout or invented payment addresses.
 

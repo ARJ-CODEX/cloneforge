@@ -45,6 +45,7 @@ public final class CoreTest {
         }
         testPackageNames();
         testSandboxState();
+        testPendingInstallRecovery();
         testCompatibility();
         File syntheticSigned = testSyntheticUtf16();
         testSyntheticUtf8AddedAttributes();
@@ -122,6 +123,112 @@ public final class CoreTest {
         check(!SandboxState.canOfferProvisioning(
                 SandboxState.MANAGED_NOT_OWNER, true),
                 "no creation offer inside another owner's profile");
+    }
+
+    // ------------------------------------------------------------------
+    // Orphan pending-install recovery (restart/process death during
+    // install confirmation left a pending record blocking the clone
+    // package forever). Negative cases matter most: a live install is
+    // never cleared or promoted, and a previously installed clone is
+    // never mistaken for proof the pending install landed.
+
+    private static void testPendingInstallRecovery() {
+        long now = 1700000000000L;
+        long stale = PendingInstallRecovery.STALE_MS;
+        // Live in this process wins over every other signal.
+        checkEq(PendingInstallRecovery.BLOCK_LIVE,
+                PendingInstallRecovery.decide(true, now - 10 * stale, now,
+                        PendingInstallRecovery.SESSION_GONE,
+                        true, 5L, 5L, now),
+                "live install never cleared or promoted");
+        checkEq(PendingInstallRecovery.BLOCK_LIVE,
+                PendingInstallRecovery.decide(true, now - 60000L, now,
+                        PendingInstallRecovery.SESSION_EXISTS,
+                        false, -1L, 5L, 0L),
+                "live young install blocks");
+        // Provably landed: same version, updated after the record.
+        checkEq(PendingInstallRecovery.PROMOTE_INSTALLED,
+                PendingInstallRecovery.decide(false, now - 60000L, now,
+                        PendingInstallRecovery.SESSION_EXISTS,
+                        true, 5L, 5L, now - 30000L),
+                "landed install promotes");
+        checkEq(PendingInstallRecovery.PROMOTE_INSTALLED,
+                PendingInstallRecovery.decide(false, now - 60000L, now,
+                        PendingInstallRecovery.SESSION_GONE,
+                        true, 5L, 5L, now - 30000L),
+                "landed install promotes before orphan clear");
+        checkEq(PendingInstallRecovery.PROMOTE_INSTALLED,
+                PendingInstallRecovery.decide(false, now - 60000L, now,
+                        PendingInstallRecovery.SESSION_UNKNOWN,
+                        true, 5L, 5L,
+                        now - 60000L
+                                - PendingInstallRecovery.CLOCK_SKEW_MS),
+                "landed within clock skew promotes");
+        // A previous clone installed before the record proves nothing.
+        checkEq(PendingInstallRecovery.BLOCK_WAIT,
+                PendingInstallRecovery.decide(false, now - 60000L, now,
+                        PendingInstallRecovery.SESSION_EXISTS,
+                        true, 5L, 5L, now - 3600000L),
+                "previous clone is not proof of landing");
+        checkEq(PendingInstallRecovery.OFFER_CLEAR_ORPHAN,
+                PendingInstallRecovery.decide(false, now - 60000L, now,
+                        PendingInstallRecovery.SESSION_GONE,
+                        true, 5L, 5L, now - 3600000L),
+                "previous clone plus gone session offers clear");
+        checkEq(PendingInstallRecovery.BLOCK_WAIT,
+                PendingInstallRecovery.decide(false, now - 60000L, now,
+                        PendingInstallRecovery.SESSION_EXISTS,
+                        true, 6L, 5L, now - 30000L),
+                "different installed version does not promote");
+        // Definitive orphans, even when young.
+        checkEq(PendingInstallRecovery.OFFER_CLEAR_ORPHAN,
+                PendingInstallRecovery.decide(false, now - 60000L, now,
+                        PendingInstallRecovery.SESSION_GONE,
+                        false, -1L, 5L, 0L),
+                "gone session offers clear");
+        checkEq(PendingInstallRecovery.OFFER_CLEAR_ORPHAN,
+                PendingInstallRecovery.decide(false, now - 60000L, now,
+                        PendingInstallRecovery.SESSION_NOT_COMMITTED,
+                        false, -1L, 5L, 0L),
+                "never-committed record offers clear");
+        // Legacy record: no timestamp, so no landing proof and no age.
+        checkEq(PendingInstallRecovery.OFFER_CLEAR_ORPHAN,
+                PendingInstallRecovery.decide(false, 0L, now,
+                        PendingInstallRecovery.SESSION_UNKNOWN,
+                        true, 5L, 5L, now),
+                "legacy record offers clear, never promotes");
+        // Stale boundary, session exists or unknown.
+        checkEq(PendingInstallRecovery.OFFER_CLEAR_ORPHAN,
+                PendingInstallRecovery.decide(false, now - stale, now,
+                        PendingInstallRecovery.SESSION_EXISTS,
+                        false, -1L, 5L, 0L),
+                "stale record offers clear at threshold");
+        checkEq(PendingInstallRecovery.BLOCK_WAIT,
+                PendingInstallRecovery.decide(false, now - stale + 1L, now,
+                        PendingInstallRecovery.SESSION_EXISTS,
+                        false, -1L, 5L, 0L),
+                "record younger than threshold waits");
+        checkEq(PendingInstallRecovery.OFFER_CLEAR_ORPHAN,
+                PendingInstallRecovery.decide(false, now - stale, now,
+                        PendingInstallRecovery.SESSION_UNKNOWN,
+                        true, 6L, 5L, now - 30000L),
+                "stale version mismatch offers clear, not promote");
+        // Young records that may still resolve wait for the system.
+        checkEq(PendingInstallRecovery.BLOCK_WAIT,
+                PendingInstallRecovery.decide(false, now - 60000L, now,
+                        PendingInstallRecovery.SESSION_UNKNOWN,
+                        false, -1L, 5L, 0L),
+                "young unknown-session record waits");
+        checkEq(PendingInstallRecovery.BLOCK_WAIT,
+                PendingInstallRecovery.decide(false, now + 3600000L, now,
+                        PendingInstallRecovery.SESSION_EXISTS,
+                        false, -1L, 5L, 0L),
+                "future timestamp is not stale");
+        checkEq(PendingInstallRecovery.OFFER_CLEAR_ORPHAN,
+                PendingInstallRecovery.decide(false, now + 3600000L, now,
+                        PendingInstallRecovery.SESSION_GONE,
+                        false, -1L, 5L, 0L),
+                "gone session offers clear despite future timestamp");
     }
 
     // ------------------------------------------------------------------
@@ -2169,7 +2276,7 @@ public final class CoreTest {
                 "real full/padded fixtures differ");
 
         File cloneForge = new File(home, "workspace/cloneforge/release/"
-                + "CloneForge-1.0.0-android.apk");
+                + "CloneForge-1.0.1-android.apk");
         if (cloneForge.isFile()) {
             ApkInfo before = ApkTransformer.inspect(cloneForge);
             CloneOptions options = new CloneOptions();

@@ -117,7 +117,22 @@ def check_dex_and_components():
     check("anonymous inner classes defined in dex", len(anon) >= 50,
           f"{len(anon)} anonymous of {len(defs)} defined classes")
     classes_dir = ROOT / "android/build/classes"
-    if classes_dir.is_dir():
+    # Stale build output must not masquerade as current-source proof:
+    # after a source edit (pre-reviewer rounds, before final pack) the
+    # compiled classes and release dex both predate the source, so
+    # comparing them only proves the old build was complete.
+    src_newest = max((p.stat().st_mtime for p in
+                      (ROOT / "src/main/java").rglob("*.java")),
+                     default=0)
+    class_files = list(classes_dir.rglob("*.class")) \
+        if classes_dir.is_dir() else []
+    class_newest = max((p.stat().st_mtime for p in class_files),
+                       default=0)
+    if class_files and src_newest > class_newest:
+        skip("dex completeness compiled-vs-defined",
+             "source newer than android/build/classes (stale build); "
+             "build.py asserts completeness at final pack")
+    elif classes_dir.is_dir():
         compiled = {"L" + str(p.relative_to(classes_dir))[:-6] + ";"
                     for p in classes_dir.rglob("*.class")}
         missing = sorted(compiled - defs)
