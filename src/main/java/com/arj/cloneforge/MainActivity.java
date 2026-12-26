@@ -1,11 +1,10 @@
 package com.arj.cloneforge;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.app.AlertDialog;
 import android.app.admin.DevicePolicyManager;
 import android.content.BroadcastReceiver;
-import android.content.ClipData;
-import android.content.ClipboardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.DialogInterface;
@@ -26,7 +25,9 @@ import android.graphics.Canvas;
 import android.graphics.Insets;
 import android.graphics.Matrix;
 import android.graphics.Typeface;
+import android.graphics.Outline;
 import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
 import android.media.ExifInterface;
 import android.net.Uri;
 import android.os.Build;
@@ -44,6 +45,8 @@ import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.DisplayCutout;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.ViewOutlineProvider;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -185,6 +188,8 @@ public class MainActivity extends Activity {
     private LinearLayout contentRoot;
     private ScrollView scrollView;
     private LinearLayout drawerPanel;
+    private LinearLayout arjFooter;
+    private boolean imeVisible;
     private View scrim;
     private TextView topTitle;
     private TextView burgerButton;
@@ -889,6 +894,15 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         mainPanel.addView(scrollView, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        // A.R.J links bar, attached full-width at the very bottom in
+        // layout flow (not a floating pill, not an overlay): it can
+        // never cover content, and content, the drawer scrim, or the
+        // keyboard can never cover it — it hides while the drawer or
+        // keyboard is up instead.
+        arjFooter = buildArjFooter();
+        mainPanel.addView(arjFooter, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(mainPanel, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -979,6 +993,10 @@ public class MainActivity extends Activity {
         if (mainPanel != null) {
             mainPanel.setPadding(left, top, right, bottom);
         }
+        // Legacy insets cannot separate IME from the navigation bar;
+        // a bottom inset beyond any nav bar means the keyboard is up.
+        imeVisible = bottom > Ui.dp(this, 120);
+        updateArjFooterVisibility();
         if (drawerPanel != null) {
             // Base drawer padding (18/22/18/18 dp, see buildDrawer)
             // plus the insets on every side.
@@ -1090,9 +1108,170 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         drawer.addView(Ui.divider(this));
-        drawer.addView(Ui.text(this, "Version 1.0.1 · Fully local · No network",
+        LinearLayout drawerLinks = buildArjLinks();
+        LinearLayout.LayoutParams linksLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        linksLp.setMargins(0, Ui.dp(this, 14), 0, Ui.dp(this, 10));
+        drawer.addView(drawerLinks, linksLp);
+        TextView drawerCopy = Ui.text(this, "\u00A9 A.R.J", 11f,
+                0xFFAA9C78, false);
+        drawerCopy.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams drawerCopyLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        drawerCopyLp.setMargins(0, 0, 0, Ui.dp(this, 6));
+        drawer.addView(drawerCopy, drawerCopyLp);
+        drawer.addView(Ui.text(this, "Version 1.0.2 · Fully local · No network",
                 12f, Ui.FAINT, false));
         return drawer;
+    }
+
+
+    // ---------------------------------------------------------------- A.R.J links
+
+    /**
+     * Attached bottom bar (never a floating pill): full-width panel
+     * background with a top border, three circular A.R.J links
+     * centered above a small copy line. No corner radius, no
+     * elevation/shadow, no side or bottom margin gap — the bar sits
+     * flush in the reserved bottom strip below the content scroller
+     * (mainPanel insets carry the system-bar safe area).
+     */
+    private LinearLayout buildArjFooter() {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.VERTICAL);
+        bar.setGravity(Gravity.CENTER_HORIZONTAL);
+        bar.setBackgroundColor(Ui.SURFACE);
+        View topBorder = new View(this);
+        topBorder.setBackgroundColor(0x59E8B73A);
+        bar.addView(topBorder, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
+        LinearLayout inner = new LinearLayout(this);
+        inner.setOrientation(LinearLayout.VERTICAL);
+        inner.setGravity(Gravity.CENTER_HORIZONTAL);
+        inner.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),
+                Ui.dp(this, 12), Ui.dp(this, 6));
+        inner.addView(buildArjLinks());
+        TextView copy = Ui.text(this, "\u00A9 A.R.J", 11f, 0xFFAA9C78, false);
+        copy.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams copyLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        copyLp.setMargins(0, Ui.dp(this, 5), 0, 0);
+        inner.addView(copy, copyLp);
+        bar.addView(inner, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        return bar;
+    }
+
+    /** GitHub, A.R.J apps home, and donate: 46dp circular links. */
+    private LinearLayout buildArjLinks() {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER);
+        row.addView(arjLinkButton("A.R.J on GitHub",
+                "https://github.com/ARJ-CODEX", null));
+        row.addView(arjLinkButton("A.R.J apps",
+                "https://arj-apps.pages.dev", "arj-home.webp"));
+        row.addView(arjLinkButton("Support A.R.J",
+                "https://arj-donate.pages.dev", "arj-donate.webp"));
+        return row;
+    }
+
+    private FrameLayout arjLinkButton(String description, final String url,
+                                      String assetName) {
+        final FrameLayout button = new FrameLayout(this);
+        GradientDrawable circle = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0xFF23232F, 0xFF101016});
+        circle.setShape(GradientDrawable.OVAL);
+        circle.setStroke(Ui.dp(this, 1), 0x8CE8B73A);
+        button.setBackground(circle);
+        button.setClipToOutline(true);
+        button.setOutlineProvider(new ViewOutlineProvider() {
+            @Override public void getOutline(View view, Outline outline) {
+                outline.setOval(0, 0, view.getWidth(), view.getHeight());
+            }
+        });
+        button.setFocusable(true);
+        button.setContentDescription(description);
+        if (assetName == null) {
+            ImageView mark = new ImageView(this);
+            int id = getResources().getIdentifier(
+                    "arj_github", "drawable", getPackageName());
+            if (id != 0) mark.setImageResource(id);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                    Ui.dp(this, 25), Ui.dp(this, 25), Gravity.CENTER);
+            button.addView(mark, lp);
+        } else {
+            ImageView image = new ImageView(this);
+            image.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            InputStream in = null;
+            try {
+                in = getAssets().open(assetName);
+                Bitmap bitmap = BitmapFactory.decodeStream(in);
+                if (bitmap != null) image.setImageBitmap(bitmap);
+            } catch (IOException e) {
+                // Link stays tappable even if its artwork cannot load.
+            } finally {
+                if (in != null) {
+                    try { in.close(); } catch (IOException ignored) { }
+                }
+            }
+            button.addView(image, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        button.setOnTouchListener(new View.OnTouchListener() {
+            @Override public boolean onTouch(View v, MotionEvent event) {
+                if (!reducedMotion()) {
+                    if (event.getAction() == MotionEvent.ACTION_DOWN) {
+                        v.animate().scaleX(0.93f).scaleY(0.93f)
+                                .setDuration(90).start();
+                    } else if (event.getAction() == MotionEvent.ACTION_UP
+                            || event.getAction() == MotionEvent.ACTION_CANCEL) {
+                        v.animate().scaleX(1f).scaleY(1f)
+                                .setDuration(120).start();
+                    }
+                }
+                return false;
+            }
+        });
+        button.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openArjLink(url); }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                Ui.dp(this, 46), Ui.dp(this, 46));
+        lp.setMargins(Ui.dp(this, 7), 0, Ui.dp(this, 7), 0);
+        button.setLayoutParams(lp);
+        return button;
+    }
+
+    private void openArjLink(String url) {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+        } catch (ActivityNotFoundException e) {
+            toast("No browser found to open this link.");
+        }
+    }
+
+    /**
+     * The footer never sits under the drawer scrim or the keyboard:
+     * INVISIBLE (space kept, no reflow) while the drawer is open,
+     * GONE (room for the keyboard) while the IME is up.
+     */
+    private void updateArjFooterVisibility() {
+        if (arjFooter == null) return;
+        if (imeVisible) {
+            arjFooter.setVisibility(View.GONE);
+        } else if (drawerOpen) {
+            arjFooter.setVisibility(View.INVISIBLE);
+        } else {
+            arjFooter.setVisibility(View.VISIBLE);
+        }
     }
 
     /** One tappable drawer quick-action row (56dp target, no overflow). */
@@ -1174,6 +1353,7 @@ public class MainActivity extends Activity {
     private void setDrawer(boolean open) {
         if (destroyed || drawerPanel == null) return;
         drawerOpen = open;
+        updateArjFooterVisibility();
         if (burgerButton != null) {
             burgerButton.setContentDescription(
                     open ? "Close navigation menu" : "Open navigation menu");
@@ -1269,7 +1449,11 @@ public class MainActivity extends Activity {
 
     private void toast(String message) {
         if (destroyed) return;
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+        Toast toast = Toast.makeText(this, message, Toast.LENGTH_LONG);
+        // Lifted clear of the A.R.J links bar at the very bottom.
+        toast.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL,
+                0, Ui.dp(this, 118));
+        toast.show();
     }
 
     /**
@@ -6076,9 +6260,7 @@ public class MainActivity extends Activity {
                         + "with A.R.J.");
 
         guideSection("Support",
-                "Project home: github.com/ARJ-CODEX/cloneforge — issues, releases and the full "
-                        + "user guide live there. See the Support section for Pro and sponsor "
-                        + "information.");
+                "See the Support section for Pro information. To support A.R.J, tap the coffee icon — it opens the official donate page.");
     }
 
     // ---------------------------------------------------------------- support & settings
@@ -6093,9 +6275,9 @@ public class MainActivity extends Activity {
         LinearLayout pro = Ui.card(this);
         pro.addView(Ui.body(this,
                 "A Pro tier is planned to support continued development. The entitlement "
-                        + "architecture (feature flags, license-key activation and sponsor links) "
-                        + "is prepared in the app, but checkout is not enabled yet: there is no "
-                        + "payment flow, wallet address, or purchase button in this build, and "
+                        + "architecture (feature flags and license-key activation) "
+                        + "is prepared in the app, but no Pro checkout is configured yet: there is no "
+                        + "payment flow or purchase button in this build, and "
                         + "nothing here will ask you for money or keys. When Pro launches, the "
                         + "free version will remain genuinely useful."));
         contentRoot.addView(pro);
@@ -6103,33 +6285,14 @@ public class MainActivity extends Activity {
         contentRoot.addView(Ui.sectionTitle(this, "Sponsor"));
         LinearLayout sponsor = Ui.card(this);
         sponsor.addView(Ui.body(this,
-                "Sponsorship will be offered through the project page once payment details "
-                        + "are published by A.R.J. Until then, the best support is reporting "
-                        + "verified bugs and sharing CloneForge with people who need a second "
-                        + "copy of an app."));
+                "To support A.R.J, tap the coffee icon — it opens the official donate page. Reporting verified bugs and sharing CloneForge with people "
+                        + "who need a second copy of an app also helps."));
         contentRoot.addView(sponsor);
 
         contentRoot.addView(Ui.sectionTitle(this, "Project"));
         LinearLayout project = Ui.card(this);
-        project.addView(Ui.kv(this, "Repository", "github.com/ARJ-CODEX/cloneforge"));
-        project.addView(Ui.kv(this, "Version", "1.0.1"));
+        project.addView(Ui.kv(this, "Version", "1.0.2"));
         project.addView(Ui.kv(this, "Created by", "A.R.J"));
-        Button copy = Ui.button(this, "Copy repository address", false);
-        copy.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                ClipboardManager clipboard = (ClipboardManager)
-                        getSystemService(CLIPBOARD_SERVICE);
-                if (clipboard != null) {
-                    clipboard.setPrimaryClip(ClipData.newPlainText(
-                            "CloneForge repository", "github.com/ARJ-CODEX/cloneforge"));
-                    toast("Repository address copied.");
-                }
-            }
-        });
-        project.addView(copy);
-        project.addView(Ui.body(this,
-                "CloneForge has no network permission, so it cannot open links itself. "
-                        + "Paste the address into your browser."));
         contentRoot.addView(project);
 
         addSettingsControls();

@@ -2276,7 +2276,7 @@ public final class CoreTest {
                 "real full/padded fixtures differ");
 
         File cloneForge = new File(home, "workspace/cloneforge/release/"
-                + "CloneForge-1.0.1-android.apk");
+                + "CloneForge-1.0.2-android.apk");
         if (cloneForge.isFile()) {
             ApkInfo before = ApkTransformer.inspect(cloneForge);
             CloneOptions options = new CloneOptions();

@@ -43,7 +43,8 @@ REQUIRED_FILES = [
     "tests/static-check.py", "tests/run-core-tests.sh", "tests/CoreTest.java",
     "scripts/generate-icon.py", "icon.svg", "icon-1024.png", "icon-512.png",
     "icon-192.png", "icon-maskable-512.png", "apple-touch-icon.png",
-    "favicon.ico", "icon-contact-sheet.png",
+    "favicon.ico", "icon-contact-sheet.png", "arj-home.webp",
+    "arj-donate.webp", "android/res/drawable/arj_github.xml",
 ]
 
 DOC_FILES = [
@@ -172,8 +173,8 @@ def check_manifest():
           "declared: " + (", ".join(sorted(declared)) or "none"))
     check("manifest package/version/sdk/backup/cleartext",
           'package="com.arj.cloneforge"' in text
-          and 'android:versionCode="10001"' in text
-          and 'android:versionName="1.0.1"' in text
+          and 'android:versionCode="10002"' in text
+          and 'android:versionName="1.0.2"' in text
           and 'android:minSdkVersion="26"' in text
           and 'android:targetSdkVersion="35"' in text
           and 'android:allowBackup="false"' in text
@@ -320,11 +321,11 @@ def check_build_script():
     build = read("android/build.py")
     required = [
         "9aa27638b892a5b50a9501d4039a158b54abbb75e5b633234c76dacfa7e9afdc",
-        "com.arj.cloneforge", "10001", "1.0.1", "aapt2", "d8", "zipalign",
+        "com.arj.cloneforge", "10002", "1.0.2", "aapt2", "d8", "zipalign",
         "apksigner", "sha256sum", "GUIDE.md", "LICENSE", "icon-512.png",
         "classes missing from dex", "ic_launcher_foreground",
         "ic_launcher_background", "ic_launcher_monochrome",
-        "CloneForge-1.0.1-android.apk",
+        "CloneForge-1.0.2-android.apk",
     ]
     missing = [term for term in required if term not in build]
     check("build script hardening present", not missing,
@@ -413,8 +414,8 @@ def check_doc_consistency():
         if fingerprint not in _norm(rel):
             problems.append(f"{rel}: cert fingerprint mismatch/missing")
     for rel in ("README.md", "CHANGELOG.md", "release/RELEASE_NOTES.md"):
-        if "1.0.1" not in read(rel):
-            problems.append(f"{rel}: version 1.0.1 not stated")
+        if "1.0.2" not in read(rel):
+            problems.append(f"{rel}: version 1.0.2 not stated")
     check("docs consistent on split/Rust/test status", not problems,
           "; ".join(problems) if problems else
           "full split-set cloning, lone-split refusal, picked-APK path, "
@@ -1282,6 +1283,58 @@ def check_fresh7_f1_f4_invariants():
           "content:// warning in both guides, truthful guide claims")
 
 
+
+def check_arj_links_overlap_invariants():
+    """A.R.J bar is an attached full-width in-flow bottom strip,
+    never a floating pill or overlay: the
+    content ScrollView (weight 1) ends above it, the drawer nav scrolls
+    above its pinned link row, toast clears it, drawer/IME hide it."""
+    main = read("src/main/java/com/arj/cloneforge/MainActivity.java")
+    problems = []
+    for term, label in (
+            ("mainPanel.addView(scrollView, new LinearLayout.LayoutParams(\n"
+             "                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))",
+             "content scroller weight 1 above footer"),
+            ("arjFooter = buildArjFooter();", "footer built"),
+            ("drawer.addView(navScroll, new LinearLayout.LayoutParams(\n"
+             "                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))",
+             "drawer nav scroller weight 1 above link row"),
+            ("toast.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL,\n"
+             "                0, Ui.dp(this, 118))", "toast clears bar"),
+            ("arjFooter.setVisibility(View.INVISIBLE)",
+             "footer hidden under drawer"),
+            ("arjFooter.setVisibility(View.GONE)",
+             "footer hidden under keyboard"),
+            ("bar.setBackgroundColor(Ui.SURFACE)",
+             "full-width panel background, no floating card"),
+            ("topBorder.setBackgroundColor(0x59E8B73A)",
+             "top border on the attached bar"),
+            ("inner.setPadding(Ui.dp(this, 12), Ui.dp(this, 8),",
+             "bar inner padding, no margin gap")):
+        if term not in main:
+            problems.append(f"missing {label}")
+    # Order in buildShell: scroller added before footer strip.
+    if main.find("mainPanel.addView(scrollView") > \
+            main.find("mainPanel.addView(arjFooter"):
+        problems.append("footer added before content scroller")
+    if main.find("drawer.addView(navScroll") > \
+            main.find("drawer.addView(drawerLinks"):
+        problems.append("drawer links added before nav scroller")
+    footer_block = main[main.find("private LinearLayout buildArjFooter()"):
+                        main.find("private LinearLayout buildArjLinks()")]
+    for term, label in (("setElevation", "footer elevation/shadow"),
+                        ("Ui.gloss", "footer gloss card background"),
+                        ("40f", "footer pill corner radius")):
+        if term in footer_block:
+            problems.append(f"floating-pill {label} still present")
+    check("A.R.J links overlap invariants (in-flow strip, pinned "
+          "drawer row, toast/drawer/IME clearance)",
+          not problems,
+          "; ".join(problems) if problems else
+          "scroll weight-1 above attached bar; drawer nav scrolls above "
+          "pinned links; toast 118dp; INVISIBLE drawer / GONE IME")
+
+
 def main():
     check_files()
     check_docs_language_and_names()
@@ -1305,6 +1358,7 @@ def main():
     check_orphan_pending_recovery_invariants()
     check_guide_and_race_identity_invariants()
     check_fresh7_f1_f4_invariants()
+    check_arj_links_overlap_invariants()
     failed = [r for r in RESULTS if r[0] == "FAIL"]
     skipped = [r for r in RESULTS if r[0] == "SKIP"]
     passed = [r for r in RESULTS if r[0] == "PASS"]

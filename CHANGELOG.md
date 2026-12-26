@@ -1,8 +1,20 @@
 # Changelog
 
 All notable changes to CloneForge are recorded here. Versions follow the
-`versionName` shown in Android app info; `versionCode` 10001 corresponds to
-version 1.0.1 (10000 was 1.0.0).
+`versionName` shown in Android app info; `versionCode` 10002 corresponds to
+version 1.0.2 (10001 was 1.0.1, 10000 was 1.0.0).
+
+## 1.0.2
+
+A.R.J links update for Android (API 26 and newer), package
+`com.arj.cloneforge`, versionCode 10002. Installs over 1.0.1 with the
+same A.R.J signing key and keeps your data and clone signing key.
+
+### Added
+
+- Three circular A.R.J link icons (GitHub, A.R.J apps home, and the
+  coffee donate icon) in the drawer menu footer and in the attached
+  bottom bar above © A.R.J. You can support A.R.J voluntarily through the coffee icon in the app, which opens the official donate page: https://arj-donate.pages.dev. No feature is locked behind a donation.
 
 ## 1.0.1
 

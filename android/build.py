@@ -11,7 +11,8 @@ No Gradle. Every stage is explicit and verified:
      the 66 dp safe zone no OEM mask clips — over a full-bleed glossy
      black background layer.
   2. aapt2 compile res/, then aapt2 link the manifest with a strict asset
-     whitelist (GUIDE.md, LICENSE, icon-512.png) and nothing else.
+     whitelist (GUIDE.md, LICENSE, icon-512.png, arj-home.webp,
+     arj-donate.webp) and nothing else.
   3. javac every .java file under ../src/main/java recursively, Java 8
      language level, bootclasspath android-35.
   4. d8 over ALL compiled class files, then assert dex completeness:
@@ -24,11 +25,11 @@ No Gradle. Every stage is explicit and verified:
      The password is supplied only via the apksigner password file; this
      script never reads, prints, or logs the secret.
   6. Verify: signing certificate SHA-256 digest, package badging
-     (com.arj.cloneforge, versionCode 10001, versionName 1.0.1), no
+     (com.arj.cloneforge, versionCode 10002, versionName 1.0.2), no
      INTERNET permission, asset whitelist, and SHA256SUMS via
      `sha256sum -c`.
 
-Output: ../release/CloneForge-1.0.1-android.apk and ../release/SHA256SUMS.
+Output: ../release/CloneForge-1.0.2-android.apk and ../release/SHA256SUMS.
 
 Toolchain (A.R.J native build layout):
   ~/workspace/native-build/toolchain/jdk21
@@ -55,7 +56,7 @@ MANIFEST = ANDROID_DIR / "AndroidManifest.xml"
 SRC_DIR = ROOT / "src" / "main" / "java"
 BUILD_DIR = ANDROID_DIR / "build"
 RELEASE_DIR = ROOT / "release"
-APK_NAME = "CloneForge-1.0.1-android.apk"
+APK_NAME = "CloneForge-1.0.2-android.apk"
 APK_OUT = RELEASE_DIR / APK_NAME
 
 TOOLCHAIN = Path.home() / "workspace" / "native-build" / "toolchain"
@@ -68,14 +69,15 @@ PASS_FILE = SIGNING_DIR / "apksigner-pass.txt"
 KEY_ALIAS = "arj-release"
 
 PACKAGE = "com.arj.cloneforge"
-VERSION_CODE = "10001"
-VERSION_NAME = "1.0.1"
+VERSION_CODE = "10002"
+VERSION_NAME = "1.0.2"
 MIN_SDK = "26"
 TARGET_SDK = "35"
 EXPECTED_CERT_SHA256 = (
     "9aa27638b892a5b50a9501d4039a158b54abbb75e5b633234c76dacfa7e9afdc"
 )
-ASSET_WHITELIST = {"GUIDE.md", "LICENSE", "icon-512.png"}
+ASSET_WHITELIST = {"GUIDE.md", "LICENSE", "icon-512.png",
+                   "arj-home.webp", "arj-donate.webp"}
 
 # density -> (legacy 48dp px, adaptive 108dp px)
 DENSITIES = {

@@ -1,6 +1,6 @@
 # CloneForge Test Report
 
-Status: CloneForge 1.0.1 is prepared for owner approval. It is not
+Status: CloneForge 1.0.2 is prepared for owner approval. It is not
 published. Split-set cloning is real-device verified (below); custom
 clone icon verification on a real phone is still pending. This report separates
 local evidence from work that still requires a real Android device, so a
@@ -80,6 +80,17 @@ local pass is never read as a device pass.
   and icon. Static gate 36 passed, 0 failed; core suite 1564
   assertions passed. Real-phone install/launch of 1.0.1 is NOT
   TESTED (real-device verification remains pending for this build).
+- Build (fresh 1.0.2 pack, 2026-12-26): A.R.J links update;
+  package `com.arj.cloneforge`, versionCode 10002, versionName 1.0.2,
+  minSdk 26, targetSdk 35, 490,687 bytes, SHA-256
+  e7ee080a61b6bec57065cfb47e5844d58fb8c25ae3868dad3ce89be41ca398e6.
+  apksigner v2+v3 verified with the stable A.R.J certificate, zipalign
+  verified, asset whitelist exactly GUIDE.md, LICENSE, icon-512.png,
+  arj-home.webp and arj-donate.webp (GitHub mark is the compiled
+  `res/drawable/arj_github.xml` vector), `sha256sum -c` passed.
+  Static gate 37 passed, 0 failed; core suite passed
+  (`bash tests/run-core-tests.sh`, ALL CORE TESTS PASSED). Real-phone
+  install/launch of 1.0.2 is NOT TESTED.
 - Permissions: `QUERY_ALL_PACKAGES`, `REQUEST_INSTALL_PACKAGES`, and
   `REQUEST_DELETE_PACKAGES`, plus CloneForge's own signature-level
   `com.arj.cloneforge.permission.INSTALL_RESULT` guard for its internal
@@ -142,7 +153,7 @@ local pass is never read as a device pass.
 
 ## Rust status
 
-No Rust component ships in 1.0.1 and no Rust/Java benchmark has been run.
+No Rust component ships in 1.0.2 and no Rust/Java benchmark has been run.
 No speed or memory figure is claimed for either language. See
 [RUST_ASSESSMENT.md](RUST_ASSESSMENT.md), including the hand-written
 parser trigger that has already fired.
@@ -168,10 +179,9 @@ parser trigger that has already fired.
 ## Release-asset freshness
 
 `GUIDE.md` is bundled inside the APK and `release/SHA256SUMS` covers the
-APK, release notes, and icon. The prepared APK was rebuilt after
-split-set cloning and its checksums verified, but later source and
-bundled-documentation edits (including the fresh7 fixes above) have
-made it stale: it does not contain the current source or `GUIDE.md`
-and requires a rebuild before any release.
+APK, release notes, and icon. The 1.0.2 APK was rebuilt fresh for this
+update (2026-12-26) and its checksums verified; any later source or
+bundled-documentation edit makes it stale and requires a rebuild
+before any release.
 Prepared is not published. No Rust component ships; that status is
 unchanged.

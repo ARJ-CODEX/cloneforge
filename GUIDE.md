@@ -31,7 +31,7 @@ Requirements: an Android phone or tablet running Android 8.0 (API 26) or
 newer, with enough free storage for the clone (roughly the size of the
 original app, twice over during preparation).
 
-1. Download `CloneForge-1.0.1-android.apk` from the official A.R.J release
+1. Download `CloneForge-1.0.2-android.apk` from the official A.R.J release
    and verify it against `SHA256SUMS` if you can (see the release notes).
 2. Open the APK. Android asks whether your browser or file manager may
    install apps; allow it for that one app. This is Android's standard
@@ -404,6 +404,12 @@ files are cleaned up — and retry with more free storage.
 Still stuck? Report the problem with the details listed in
 [CONTRIBUTING.md](CONTRIBUTING.md). Never include passwords, tokens, or
 another publisher's APK files in a report.
+
+## Support and Pro
+
+CloneForge is free to use. A Pro tier is planned, but no Pro checkout is
+configured yet and nothing in the app asks for payment. To support A.R.J,
+tap the coffee icon — it opens the official donate page.
 
 ## Contributor credit
 
