@@ -10,7 +10,7 @@ data anywhere.
 
 - **Platform:** Android only (Android 8.0 / API 26 or newer)
 - **Package:** `com.arj.cloneforge`
-- **Version:** 1.0.2
+- **Version:** 1.0.3
 - **License:** proprietary A.R.J license — see [LICENSE](LICENSE)
 
 ## What CloneForge does
@@ -70,7 +70,7 @@ manage, and respect each app publisher's terms.
 
 ## Install
 
-Download `CloneForge-1.0.2-android.apk` from the GitHub release, verify it
+Download `CloneForge-1.0.3-android.apk` from the GitHub release, verify it
 against `SHA256SUMS` as described in
 [release/RELEASE_NOTES.md](release/RELEASE_NOTES.md), and install it. Android
 will ask you to allow installs from your browser or file manager once; the
@@ -117,7 +117,7 @@ against the Android 35 bootclasspath, dexes **all** class files (including
 inner and anonymous `$` classes) with `d8`, asserts dex completeness,
 zipaligns, signs with the stable A.R.J release key, and verifies the
 certificate digest, package badging, asset whitelist, and SHA-256 checksums
-before writing `release/CloneForge-1.0.2-android.apk`. Signing material is
+before writing `release/CloneForge-1.0.3-android.apk`. Signing material is
 read only through the apksigner password file; it is never printed or
 committed.
 
@@ -138,7 +138,7 @@ evidence and its limits.
 ## Support and Pro
 
 CloneForge is free to use. A Pro tier is planned, but no Pro checkout is
-configured in 1.0.2: there is no payment flow or purchase button in this
+configured in 1.0.3: there is no payment flow or purchase button in this
 build, and CloneForge never shows a placeholder checkout or invented
 payment addresses. You can support A.R.J voluntarily through the coffee icon in the app, which opens the official donate page: https://arj-donate.pages.dev. No feature is locked behind a donation.
 

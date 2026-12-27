@@ -1,8 +1,20 @@
 # Changelog
 
 All notable changes to CloneForge are recorded here. Versions follow the
-`versionName` shown in Android app info; `versionCode` 10002 corresponds to
-version 1.0.2 (10001 was 1.0.1, 10000 was 1.0.0).
+`versionName` shown in Android app info; `versionCode` 10003 corresponds to
+version 1.0.3 (10002 was 1.0.2, 10001 was 1.0.1, 10000 was 1.0.0).
+
+## 1.0.3
+
+Interface label cleanup update for Android (API 26 and newer), package
+`com.arj.cloneforge`, versionCode 10003. Installs over 1.0.2 with the
+same A.R.J signing key and keeps your data and clone signing key.
+
+### Changed
+
+- Removed the redundant author label from the interface; the three
+  circular A.R.J link icons (GitHub, A.R.J apps home, and the coffee
+  donate icon) and © A.R.J remain.
 
 ## 1.0.2
 

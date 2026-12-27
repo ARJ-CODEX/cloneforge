@@ -173,8 +173,8 @@ def check_manifest():
           "declared: " + (", ".join(sorted(declared)) or "none"))
     check("manifest package/version/sdk/backup/cleartext",
           'package="com.arj.cloneforge"' in text
-          and 'android:versionCode="10002"' in text
-          and 'android:versionName="1.0.2"' in text
+          and 'android:versionCode="10003"' in text
+          and 'android:versionName="1.0.3"' in text
           and 'android:minSdkVersion="26"' in text
           and 'android:targetSdkVersion="35"' in text
           and 'android:allowBackup="false"' in text
@@ -321,11 +321,11 @@ def check_build_script():
     build = read("android/build.py")
     required = [
         "9aa27638b892a5b50a9501d4039a158b54abbb75e5b633234c76dacfa7e9afdc",
-        "com.arj.cloneforge", "10002", "1.0.2", "aapt2", "d8", "zipalign",
+        "com.arj.cloneforge", "10003", "1.0.3", "aapt2", "d8", "zipalign",
         "apksigner", "sha256sum", "GUIDE.md", "LICENSE", "icon-512.png",
         "classes missing from dex", "ic_launcher_foreground",
         "ic_launcher_background", "ic_launcher_monochrome",
-        "CloneForge-1.0.2-android.apk",
+        "CloneForge-1.0.3-android.apk",
     ]
     missing = [term for term in required if term not in build]
     check("build script hardening present", not missing,
@@ -414,8 +414,8 @@ def check_doc_consistency():
         if fingerprint not in _norm(rel):
             problems.append(f"{rel}: cert fingerprint mismatch/missing")
     for rel in ("README.md", "CHANGELOG.md", "release/RELEASE_NOTES.md"):
-        if "1.0.2" not in read(rel):
-            problems.append(f"{rel}: version 1.0.2 not stated")
+        if "1.0.3" not in read(rel):
+            problems.append(f"{rel}: version 1.0.3 not stated")
     check("docs consistent on split/Rust/test status", not problems,
           "; ".join(problems) if problems else
           "full split-set cloning, lone-split refusal, picked-APK path, "

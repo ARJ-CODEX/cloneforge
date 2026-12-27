@@ -1021,7 +1021,6 @@ public class MainActivity extends Activity {
         brandTexts.setOrientation(LinearLayout.VERTICAL);
         brandTexts.addView(Ui.text(this, "CloneForge", 26f, Ui.GOLD_BRIGHT, true));
         brandTexts.addView(Ui.text(this, "Clone · Sandbox · Extract", 13f, Ui.MUTED, false));
-        brandTexts.addView(Ui.text(this, "by A.R.J", 13f, Ui.RED_BRIGHT, true));
         header.addView(brandTexts, new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         TextView close = Ui.text(this, "✕", 20f, Ui.MUTED, true);
@@ -1123,7 +1122,7 @@ public class MainActivity extends Activity {
                         ViewGroup.LayoutParams.WRAP_CONTENT);
         drawerCopyLp.setMargins(0, 0, 0, Ui.dp(this, 6));
         drawer.addView(drawerCopy, drawerCopyLp);
-        drawer.addView(Ui.text(this, "Version 1.0.2 · Fully local · No network",
+        drawer.addView(Ui.text(this, "Version 1.0.3 · Fully local · No network",
                 12f, Ui.FAINT, false));
         return drawer;
     }
@@ -6291,7 +6290,7 @@ public class MainActivity extends Activity {
 
         contentRoot.addView(Ui.sectionTitle(this, "Project"));
         LinearLayout project = Ui.card(this);
-        project.addView(Ui.kv(this, "Version", "1.0.2"));
+        project.addView(Ui.kv(this, "Version", "1.0.3"));
         project.addView(Ui.kv(this, "Created by", "A.R.J"));
         contentRoot.addView(project);
 
