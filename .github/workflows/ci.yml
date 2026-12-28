@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install image libraries
+        run: python3 -m pip install --quiet pillow numpy
+      - name: Download published release APK for verification
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          gh release download v1.0.3 --pattern CloneForge-1.0.3-android.apk --dir release --clobber
+      - name: Static checks
+        run: python3 tests/static-check.py
+      - name: MiniMax-lesson regression checks
+        run: python3 tests/minimax-lessons-check.py
+
+  core-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Core tests and signed-clone verification
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BUILD_TOOLS="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -n1)"
+          export PATH="$BUILD_TOOLS:$PATH"
+          bash tests/run-core-tests.sh

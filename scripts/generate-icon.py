@@ -182,8 +182,16 @@ def checker(px, cell=24):
 
 
 def font(px):
-    path = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-    return ImageFont.truetype(path, px)
+    candidates = (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/dejavu/DejaVuSans-Bold.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+    )
+    for path in candidates:
+        if Path(path).is_file():
+            return ImageFont.truetype(path, px)
+    return ImageFont.load_default(size=px)
 
 
 def contact_sheet(icon):

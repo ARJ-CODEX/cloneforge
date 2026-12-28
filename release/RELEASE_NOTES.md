@@ -1,18 +1,32 @@
-# CloneForge 1.0.0 — Release Notes
+# CloneForge 1.0.3 — Release Notes
 
 CloneForge by **A.R.J** is an Android app for running a second, separate
 copy of an app you already have installed, and for extracting an installed
 app's package files for backup or inspection. It works entirely on the
 device and has no Internet permission.
 
+## What's new in 1.0.3
+
+Interface label cleanup update for Android (API 26 and newer).
+
+- Removed the redundant author label from the interface; the three
+  circular A.R.J link icons (GitHub, A.R.J apps home, and the coffee
+  donate icon) and Ac A.R.J remain.
+- Includes the 1.0.2 A.R.J links update (drawer footer and bottom bar)
+  and the 1.0.1 hardening fixes: install-result correlation, per-build
+  cancel tokens, pending-install recovery, sandbox reset behaviour on
+  Android 8.0/8.1, Android 15/16 edge-to-edge insets, and cache-clear
+  registration for build, import, and export.
+
 ## Highlights
 
 - **Clone an app** — a single-APK app, an installed split app (base plus
-  every split), or a picked APK / full `.apks` bundle — into a second copy
-  with a distinct package identity, signed on the device and installed
-  alongside the original, for example a second account in the same
-  profile. Split sets are rewritten as a whole and installed together in
-  one install; their resources are never merged or rebuilt.
+  every split), or a single APK file you pick / full `.apks` bundle —
+  into a second copy with a distinct package identity, signed on the
+  device and installed alongside the original, for example a second
+  account in the same profile. Split sets are rewritten as a whole and
+  installed together in one install; their resources are never merged or
+  rebuilt.
 - **Custom clone name and icon.** Rename the clone, add an optional
   badge, and optionally pick a photo or image as its launcher icon
   (centre-cropped, previewed, stored privately, reused on rebuilds).
@@ -34,8 +48,9 @@ device and has no Internet permission.
   records without exporting signing keys.
 - **Plain-language permission review** of the source app before cloning or
   extracting.
-- **Complete in-app user guide**, the same text as `GUIDE.md` in the
-  repository, plus the bundled proprietary A.R.J license.
+- **In-app user guide** in condensed form inside the app, with the full
+  `GUIDE.md` reference bundled in the APK, plus the bundled proprietary
+  A.R.J license.
 - **Launcher icon** with adaptive, round, and monochrome themed variants:
   glossy black FORGE frame, shiny gold and glossy red overlapping phone
   tiles, transparent outside the frame, no white anywhere.
@@ -52,7 +67,7 @@ device and has no Internet permission.
 
 ## Install and verify
 
-1. Download `CloneForge-1.0.0-android.apk` and `SHA256SUMS` from the
+1. Download `CloneForge-1.0.3-android.apk` and `SHA256SUMS` from the
    official release.
 2. Verify the download:
 
@@ -71,7 +86,7 @@ fingerprint:
 9A:A2:76:38:B8:92:A5:B5:0A:95:01:D4:03:9A:15:8B:54:AB:BB:75:E5:B6:33:23:4C:76:DA:CF:A7:E9:AF:DC
 ```
 
-Package `com.arj.cloneforge`, versionCode 10000, versionName 1.0.0. Future
+Package `com.arj.cloneforge`, versionCode 10003, versionName 1.0.3. Future
 updates signed with the same key install over this release and keep your
 data and clone signing key.
 

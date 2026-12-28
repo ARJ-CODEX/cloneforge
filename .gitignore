@@ -17,3 +17,4 @@ local.properties
 .idea/
 *.class
 apksigner-pass.txt
+release/*.apk
